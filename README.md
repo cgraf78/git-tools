@@ -706,14 +706,19 @@ reaches is kept (`unique-commits`). Precisely:
 git cleanup-repo --all --remove-worktrees
 ```
 
-Before removing an otherwise eligible worktree, the command can prune two
-explicit classes of disposable top-level entries:
+Before removing an otherwise eligible worktree, the command can prune three
+classes of disposable entries:
 
-- A real top-level directory with no tracked content whose real, untracked
+- A real top-level directory (or an ignored nested directory) with no
+  tracked content whose real, untracked
   `CACHEDIR.TAG` file begins with the standard
   `Signature: 8a477f597d28d172789f06886806bc55` line. A directory holding
   tracked files is a source directory and never counts, so a committed tag
-  cannot authorize deleting untracked work.
+  cannot authorize deleting untracked work. A nested cache with an
+  intervening symlink or a nested Git repository is not disposable.
+- An ignored `__pycache__` directory containing only regular, ignored
+  CPython bytecode for adjacent tracked Python sources. No other files
+  inside that directory are authorized for removal.
 - A literal top-level entry named by the target repository's local
   `cleanupRepo.worktreePrunePath` configuration.
 
@@ -727,7 +732,9 @@ git config --local --add cleanupRepo.worktreePrunePath .cache
 This setting is deletion authorization. Values must be single top-level names;
 absolute, nested, traversal, `.git`, newline-bearing, and path-separator values
 are rejected. Global and command-line configuration cannot grant this
-authorization. Pruning uses a path-limited `git clean -fdx` and then repeats the
+authorization. Pruning uses a path-limited `git clean -fdx` for tagged or
+explicitly opted-in entries, and individual unlinks for recognized Python
+bytecode. It then repeats the
 full tracked, untracked, ignored, and index-hidden checks. If unknown content is
 already present at preflight, no disposable entry is pruned. Content observed
 by the post-prune recheck stops worktree and branch removal. Dry-run reports the

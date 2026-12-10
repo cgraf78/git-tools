@@ -396,14 +396,19 @@ retrying with
 .B \-\-no\-fetch
 is safe.
 .SH WORKTREE PRUNING
-Before removing an otherwise eligible linked worktree, the command recognizes
-two explicit classes of disposable top-level entries. A real top-level
-directory with no tracked content is disposable when its real, untracked
+Before removing an otherwise eligible linked worktree, a real top-level
+directory (or an ignored nested directory) with no tracked content is
+disposable when its real, untracked
 .B CACHEDIR.TAG
 file begins with the standard
 .B Signature: 8a477f597d28d172789f06886806bc55
 line; a directory holding tracked files is a source directory and never
-counts. A repository can authorize another literal top-level entry with a
+counts. Intervening symlinks and nested Git repositories protect nested
+caches. An ignored
+.B __pycache__
+containing only regular, ignored CPython bytecode for adjacent tracked Python
+sources is also disposable. Only the verified bytecode files are unlinked
+there. A repository can authorize another literal top-level entry with a
 repository-local, multi-valued setting:
 .PP
 .nf

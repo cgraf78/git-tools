@@ -264,28 +264,160 @@ gt_cleanup_load_prune_paths() {
   GT_CLEANUP_ERROR=""
 }
 
-_gt_cleanup_entry_has_cache_tag() {
-  local path="$1" entry="$2" signature="" tracked
+_gt_cleanup_real_cache_dir() {
+  local path="$1" remaining="$2" component
 
-  # Restrict automatic recognition to real, top-level directories and real
-  # tags. A symlink must never turn cache pruning into traversal outside the
-  # worktree.
-  case "$entry" in
-    "" | . | .. | .git | */*) return 1 ;;
+  # Git normally provides relative paths, but never follow a substitute
+  # symlink or an administrative directory on the way to a nested cache.
+  case "$remaining" in
+    "" | /* | */ | *\\* | *[[:cntrl:]]*) return 1 ;;
   esac
-  [[ -d "$path/$entry" && ! -L "$path/$entry" ]] || return 1
+  while :; do
+    component=${remaining%%/*}
+    case "$component" in
+      "" | . | .. | .[Gg][Ii][Tt]) return 1 ;;
+    esac
+    path+="/$component"
+    [[ -d "$path" && ! -L "$path" ]] || return 1
+    [[ "$remaining" == */* ]] || break
+    remaining=${remaining#*/}
+  done
+}
+
+_gt_cleanup_cache_untracked() {
+  local tracked
+  tracked=$(gt_git_without_local_env -C "$1" ls-files -- \
+    ":(top,literal)$2" 2>/dev/null) || return 1
+  [[ -z "$tracked" ]]
+}
+
+_gt_cleanup_entry_has_cache_tag() {
+  local path="$1" entry="$2" signature=""
+  local expected='Signature: 8a477f597d28d172789f06886806bc55'
+
+  _gt_cleanup_real_cache_dir "$path" "$entry" || return 1
   [[ -f "$path/$entry/CACHEDIR.TAG" &&
     ! -L "$path/$entry/CACHEDIR.TAG" ]] || return 1
-  IFS= read -r signature <"$path/$entry/CACHEDIR.TAG" || return 1
-  [[ "$signature" == "Signature: 8a477f597d28d172789f06886806bc55" ]] ||
-    return 1
+  # Ruff writes a signature-only tag with no final newline. Accept exact
+  # EOF or a newline, but do not let Bash silently discard embedded NULs.
+  if IFS= LC_ALL=C read -r -d '' -n "$(("${#expected}" + 1))" signature \
+    <"$path/$entry/CACHEDIR.TAG"; then
+    [[ "$signature" == "$expected"$'\n' ]] || return 1
+  else
+    [[ "$signature" == "$expected" ]] || return 1
+  fi
   # A cache directory holds only generated files. One with tracked content
   # (or a committed tag) is a source directory, and pruning it would delete
   # the user's untracked work there, so it never counts; neither does one
   # whose tracked content cannot be listed.
-  tracked=$(gt_git_without_local_env -C "$path" ls-files -- \
-    ":(top,literal)$entry" 2>/dev/null) || return 1
-  [[ -z "$tracked" ]]
+  _gt_cleanup_cache_untracked "$path" "$entry"
+}
+
+# Emit the exact regular, ignored bytecode files for tracked Python sources.
+# An ignored directory row from Git does not establish what is inside it.
+_gt_cleanup_bytecode_files() {
+  local path="$1" entry="$2" dir="$1/$2" parent="" file leaf source
+  local pattern='^([^./][^/]*)\.cpython-[0-9]+(\.opt-[0-9]+|-pytest-[0-9]+(\.[0-9]+)*)?\.pyc$'
+  local -a files=()
+
+  [[ ${entry##*/} == __pycache__ ]] || return 1
+  _gt_cleanup_real_cache_dir "$path" "$entry" || return 1
+  _gt_cleanup_cache_mount_safe "$path" "$entry" || return 1
+  _gt_cleanup_cache_untracked "$path" "$entry" || return 1
+  [[ "$entry" != */* ]] || parent="${entry%/*}/"
+  for file in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [[ -e "$file" || -L "$file" ]] || continue
+    leaf=${file##*/}
+    [[ -f "$file" && ! -L "$file" && "$leaf" != *[[:cntrl:]]* ]] || return 1
+    [[ "$leaf" =~ $pattern ]] || return 1
+    source="$parent${BASH_REMATCH[1]}.py"
+    [[ -f "$path/$source" && ! -L "$path/$source" ]] || return 1
+    gt_git_without_local_env -C "$path" ls-files --error-unmatch -- \
+      ":(top,literal)$source" >/dev/null 2>&1 || return 1
+    gt_git_without_local_env -C "$path" check-ignore --quiet -- \
+      "$entry/$leaf" || return 1
+    files+=("$leaf")
+  done
+  [[ -n ${files[0]+x} ]] || return 1
+  printf '%s\n' "${files[@]}"
+}
+
+_gt_cleanup_nested_cache() {
+  local path="$1" remaining="${2%/}" entry=""
+
+  [[ "$3" == "!!" ]] || return 1
+
+  # Prefer the outermost cache containing the entry. Its marker already
+  # authorizes all contents, so a nested marker must not add a second prune.
+  while [[ -n "$remaining" ]]; do
+    entry="${entry:+$entry/}${remaining%%/*}"
+    if _gt_cleanup_entry_has_cache_tag "$path" "$entry"; then
+      _gt_cleanup_cache_tree_safe "$path" "$entry" || return 1
+      printf '%s\n' "$entry"
+      return 0
+    elif _gt_cleanup_bytecode_files "$path" "$entry" >/dev/null; then
+      printf '%s\n' "$entry"
+      return 0
+    fi
+    [[ "$remaining" == */* ]] || return 1
+    remaining=${remaining#*/}
+  done
+  return 1
+}
+
+# Check a Linux mount table on stdin for a mount at, beneath or on the way
+# to the cache, ignoring the filesystem already containing the checkout.
+_gt_cleanup_cache_mountinfo_safe() {
+  local base="$1" dir="$2" _id _parent _device _root mounted _rest
+  case "$dir" in *\\* | *[[:cntrl:]]*) return 1 ;; esac
+  dir=${dir// /\\040}
+  base=${base// /\\040}
+  while IFS=' ' read -r _id _parent _device _root mounted _rest; do
+    [[ "$mounted" != "$dir" && "$mounted" != "$dir/"* ]] || return 1
+    if [[ "$mounted" == "$base/"* && "$dir" == "$mounted/"* ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+_gt_cleanup_cache_mount_safe() {
+  local entry="$2" base dir current remainder device devices other
+  local -a stat_args
+  base=$(cd -P -- "$1" && pwd -P) || return 1
+  dir="$base/$entry"
+  if [[ -r /proc/self/mountinfo ]]; then
+    _gt_cleanup_cache_mountinfo_safe "$base" "$dir" </proc/self/mountinfo
+    return
+  fi
+  # Without Linux's mount table, check device boundaries with GNU or BSD
+  # stat. Only the mount-table path detects same-device bind mounts.
+  stat_args=(-c '%d')
+  if ! device=$(stat "${stat_args[@]}" "$base" 2>/dev/null); then
+    stat_args=(-f '%d')
+    device=$(stat "${stat_args[@]}" "$base" 2>/dev/null) || return 1
+  fi
+  current=$base
+  remainder=$entry
+  while :; do
+    current+="/${remainder%%/*}"
+    [[ $(stat "${stat_args[@]}" "$current" 2>/dev/null) == "$device" ]] || return 1
+    [[ "$remainder" == */* ]] || break
+    remainder=${remainder#*/}
+  done
+  devices=$(find "$dir" -xdev -type d -exec stat "${stat_args[@]}" {} +) || return 1
+  while IFS= read -r other; do
+    [[ "$other" == "$device" ]] || return 1
+  done <<<"$devices"
+}
+
+_gt_cleanup_cache_tree_safe() {
+  local git_metadata
+  _gt_cleanup_cache_mount_safe "$1" "$2" || return 1
+  # Git avoids cleaning a nested repository. Detect it before we prune a
+  # neighboring cache too, keeping the whole blocked worktree untouched.
+  git_metadata=$(find "$1/$2" -iname .git -print) || return 1
+  [[ -z "$git_metadata" ]]
 }
 
 _gt_cleanup_entry_is_disposable() {
@@ -295,16 +427,18 @@ _gt_cleanup_entry_is_disposable() {
     ${GT_CLEANUP_PRUNE_PATHS[@]+"${GT_CLEANUP_PRUNE_PATHS[@]}"}; do
     [[ "$configured" != "$entry" ]] || return 0
   done
-  _gt_cleanup_entry_has_cache_tag "$path" "$entry"
+  _gt_cleanup_entry_has_cache_tag "$path" "$entry" &&
+    _gt_cleanup_cache_mount_safe "$path" "$entry"
 }
 
 _gt_cleanup_classify_status() {
-  local path="$1" entry record="" top
+  local path="$1" mode="${2:-state}" entry record="" top nested=""
+  local -a nested_caches=()
   local has_dirty=0 has_disposable=0 has_hidden=0 malformed=0
   # Status lists every untracked file under a cache, and the disposable check
   # can run Git; status output is sorted, so remembering the last top-level
   # entry's answer asks once per entry instead of once per file.
-  local last_top="" last_disposable=0
+  local last_top="" last_disposable=0 last_nested=""
   # The top-level entries that keep the worktree, for the human message.
   local blockers="" blocker_count=0
 
@@ -331,6 +465,10 @@ _gt_cleanup_classify_status() {
           fi
           if [[ "$last_disposable" == 1 ]]; then
             has_disposable=1
+          elif nested=$(_gt_cleanup_nested_cache "$path" "$entry" "${record:0:2}"); then
+            has_disposable=1
+            [[ "$last_nested" == "$nested" ]] || nested_caches+=("$nested")
+            last_nested=$nested
           else
             has_hidden=1
             [[ "$entry" != */* ]] || top+=/
@@ -347,6 +485,12 @@ _gt_cleanup_classify_status() {
   done
 
   [[ "$malformed" == 0 ]] || return 1
+  if [[ "$mode" == nested ]]; then
+    # Do not start any prune if a protected file appeared after the gate.
+    [[ "$has_dirty" == 0 && "$has_hidden" == 0 ]] || return 1
+    printf '%s\n' ${nested_caches[@]+"${nested_caches[@]}"}
+    return 0
+  fi
   if [[ "$has_dirty" == 1 ]]; then
     printf 'dirty\n'
   elif [[ "$has_hidden" == 1 ]]; then
@@ -359,13 +503,13 @@ _gt_cleanup_classify_status() {
 }
 
 _gt_cleanup_status_state() {
-  local path="$1" state status=0
+  local path="$1" mode="${2:-state}" state status=0
 
   state=$(
     set -o pipefail
     GIT_OPTIONAL_LOCKS=0 gt_git_without_local_env -C "$path" status \
       --porcelain=v1 -z --ignored=matching --untracked-files=all \
-      2>/dev/null | _gt_cleanup_classify_status "$path"
+      2>/dev/null | _gt_cleanup_classify_status "$path" "$mode"
   ) || status=$?
   [[ "$status" == 0 ]] || return 1
   printf '%s\n' "$state"
@@ -394,7 +538,7 @@ _gt_cleanup_note_path() {
 }
 
 # @brief Print a worktree's content state: clean, disposable (only untracked or
-# ignored entries that are cache-tagged or configured as disposable), dirty
+# ignored entries that are proven generated or configured as disposable), dirty
 # (tracked changes), hidden (other untracked or ignored content, or index
 # entries marked skip-worktree or assume-unchanged), or unknown. A hidden
 # state is followed by a tab and a human description naming what keeps the
@@ -451,10 +595,42 @@ _gt_cleanup_prune_entry() {
   fi
 }
 
-_gt_cleanup_prune_disposable_entries() {
-  local path="$1" configured entry existing seen tag
-  local -a entries=()
+_gt_cleanup_prune_bytecode() {
+  local path="$1" entry="$2" files leaf physical parent
+  files=$(_gt_cleanup_bytecode_files "$path" "$entry") || return 1
+  if [[ "$GT_CLEANUP_DRY_RUN" == 1 ]]; then
+    _gt_cleanup_prune_entry "$path" "$entry"
+    return
+  fi
+  gt_cleanup_report prune-entry "$path" disposable "$entry" \
+    "pruning disposable worktree entry: $path/$entry"
+  physical=$(cd -P -- "$path" && pwd -P) || return 1
+  (
+    cd -P -- "$physical/$entry" || return 1
+    [[ "$(pwd -P)" == "$physical/$entry" ]] || return 1
+    _gt_cleanup_cache_mount_safe "$physical" "$entry" || return 1
+    # Work from the open directory and unlink leaves. A directory replacing a
+    # planned leaf must not become a recursive Git pathspec.
+    while IFS= read -r leaf; do
+      [[ -f "./$leaf" && ! -L "./$leaf" ]] || return 1
+      unlink "./$leaf" || return 1
+    done <<<"$files"
+  ) || return 1
+  parent=$physical
+  [[ "$entry" != */* ]] || parent+="/${entry%/*}"
+  (
+    cd -P -- "$parent" || return 1
+    [[ "$(pwd -P)" == "$parent" ]] || return 1
+    _gt_cleanup_cache_mount_safe "$physical" "$entry" || return 1
+    rmdir -- "./${entry##*/}"
+  )
+}
 
+_gt_cleanup_prune_disposable_entries() {
+  local path="$1" configured entry existing seen tag nested
+  local -a entries=() tagged=()
+
+  nested=$(_gt_cleanup_status_state "$path" nested) || return 1
   for configured in \
     ${GT_CLEANUP_PRUNE_PATHS[@]+"${GT_CLEANUP_PRUNE_PATHS[@]}"}; do
     entries+=("$configured")
@@ -474,12 +650,29 @@ _gt_cleanup_prune_disposable_entries() {
         break
       fi
     done
-    [[ "$seen" == 1 ]] || entries+=("$entry")
+    if [[ "$seen" != 1 ]]; then
+      _gt_cleanup_cache_tree_safe "$path" "$entry" || return 1
+      tagged+=("$entry")
+    fi
   done
 
   for entry in ${entries[@]+"${entries[@]}"}; do
     _gt_cleanup_prune_entry "$path" "$entry" || return 1
   done
+  for entry in ${tagged[@]+"${tagged[@]}"}; do
+    _gt_cleanup_entry_has_cache_tag "$path" "$entry" || return 1
+    _gt_cleanup_cache_tree_safe "$path" "$entry" || return 1
+    _gt_cleanup_prune_entry "$path" "$entry" || return 1
+  done
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    if _gt_cleanup_entry_has_cache_tag "$path" "$entry"; then
+      [[ $(_gt_cleanup_nested_cache "$path" "$entry" '!!') == "$entry" ]] || return 1
+      _gt_cleanup_prune_entry "$path" "$entry" || return 1
+    else
+      _gt_cleanup_prune_bytecode "$path" "$entry" || return 1
+    fi
+  done <<<"$nested"
 }
 
 # @brief Succeed when a local branch still points at an expected commit OID.

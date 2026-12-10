@@ -1706,7 +1706,7 @@ stream_output=$(cd "$readonly_repo" &&
     umask 000
     TMPDIR="$stream_tmp" "$ROOT/bin/git-cleanup-repo" \
       --base main --dry-run 2>&1
-  ))
+  ) )
 _assert_contains "streamed squash proof still reports exact merge" \
   "would delete readonly-squash at " "$stream_output"
 _assert_eq "successful squash proof removes private workspace" "" \
@@ -1750,7 +1750,7 @@ cleanup_failure_output=$(cd "$readonly_repo" &&
       PATH="$cleanup_failure_bin:$PATH" \
       GIT_PATCH_REAL_RM="$cleanup_real_rm" \
       "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1
-  ))
+  ) )
 _assert_contains "workspace cleanup failure is not accepted as merged" \
   "keeping readonly-squash; merge not proven" "$cleanup_failure_output"
 cleanup_artifacts=$(_tool_artifacts "$cleanup_tmp")
@@ -2467,6 +2467,148 @@ _assert_eq "standard cache tag does not strand branch" "" \
   "$(git -C "$tagged_cache_repo" branch --list --format='%(refname:short)' tagged-cache)"
 _assert_eq "standard cache tag does not strand worktree" missing \
   "$(if [[ -e "$tagged_cache_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+
+# Caches inside a source directory must not make that source directory
+# disposable. Reproduce the ignored Ruff and Python paths found on NAS.
+nested_cache_repo=$(_clone_remote)
+mkdir "$nested_cache_repo/src"
+_commit_file "$nested_cache_repo" src/module.py 'pass' "add tracked Python source"
+_commit_file "$nested_cache_repo" .gitignore $'.ruff_cache/\n__pycache__/' \
+  "ignore generated caches"
+git -C "$nested_cache_repo" push --quiet origin main
+nested_cache_root=$(_tmpdir)
+nested_cache_fixture() {
+  local wt="$nested_cache_root/$1"
+  git -C "$nested_cache_repo" worktree add --quiet "$wt" -b "$1" main
+  mkdir -p "$wt/src/.ruff_cache" "$wt/src/__pycache__" "$wt/.ruff_cache"
+  # Ruff's actual marker is a signature with no trailing newline.
+  printf '%s' 'Signature: 8a477f597d28d172789f06886806bc55' \
+    >"$wt/src/.ruff_cache/CACHEDIR.TAG"
+  printf '%s' 'Signature: 8a477f597d28d172789f06886806bc55' \
+    >"$wt/.ruff_cache/CACHEDIR.TAG"
+  printf 'cache\n' >"$wt/src/.ruff_cache/data"
+  printf 'bytecode\n' >"$wt/src/__pycache__/module.cpython-314.pyc"
+}
+nested_cache_fixture nested-cache
+nested_cache_dir=$nested_cache_root/nested-cache
+mkdir "$nested_cache_dir/src/.ruff_cache/inner"
+printf '%s\n' 'Signature: 8a477f597d28d172789f06886806bc55' \
+  >"$nested_cache_dir/src/.ruff_cache/inner/CACHEDIR.TAG"
+nested_cache_dry_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nested_cache_dir" --dry-run 2>&1)
+_assert_contains "dry run recognizes nested tagged cache" \
+  "would prune disposable worktree entry: $nested_cache_dir/src/.ruff_cache" \
+  "$nested_cache_dry_output"
+_assert_contains "top-level Ruff tags also work without a trailing newline" \
+  "would prune disposable worktree entry: $nested_cache_dir/.ruff_cache" \
+  "$nested_cache_dry_output"
+_assert_not_contains "an inner marker does not schedule a second deletion" \
+  "would prune disposable worktree entry: $nested_cache_dir/src/.ruff_cache/inner" \
+  "$nested_cache_dry_output"
+_assert_contains "dry run recognizes ignored compiled Python source" \
+  "would prune disposable worktree entry: $nested_cache_dir/src/__pycache__" \
+  "$nested_cache_dry_output"
+_assert_eq "nested cache dry run preserves bytecode" bytecode \
+  "$(cat "$nested_cache_dir/src/__pycache__/module.cpython-314.pyc")"
+nested_cache_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nested_cache_dir" 2>&1)
+_assert_contains "nested generated caches permit worktree removal" \
+  "deleting nested-cache (all)" "$nested_cache_output"
+_assert_eq "nested cache worktree removed" missing \
+  "$(if [[ -e "$nested_cache_dir" ]]; then printf present; else printf missing; fi)"
+_assert_eq "base source unaffected" pass "$(cat "$nested_cache_repo/src/module.py")"
+
+nested_cache_fixture mixed-bytecode
+mixed_bytecode_dir=$nested_cache_root/mixed-bytecode
+printf 'local note\n' >"$mixed_bytecode_dir/src/__pycache__/keep.txt"
+mixed_bytecode_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$mixed_bytecode_dir" 2>&1)
+_assert_contains "a non-bytecode file inside an ignored bytecode directory keeps the worktree" \
+  "worktree has hidden local content: $mixed_bytecode_dir" "$mixed_bytecode_output"
+_assert_eq "mixed bytecode keeps local note" 'local note' \
+  "$(cat "$mixed_bytecode_dir/src/__pycache__/keep.txt")"
+_assert_eq "mixed bytecode prevents pruning the neighboring tagged cache" cache \
+  "$(cat "$mixed_bytecode_dir/src/.ruff_cache/data")"
+
+nested_cache_fixture unknown-bytecode
+unknown_bytecode_dir=$nested_cache_root/unknown-bytecode
+printf 'local data\n' >"$unknown_bytecode_dir/src/__pycache__/unknown.cpython-314.pyc"
+unknown_bytecode_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$unknown_bytecode_dir" 2>&1)
+_assert_contains "bytecode without tracked source remains protected" \
+  "worktree has hidden local content: $unknown_bytecode_dir" "$unknown_bytecode_output"
+_assert_eq "unknown bytecode remains present" 'local data' \
+  "$(cat "$unknown_bytecode_dir/src/__pycache__/unknown.cpython-314.pyc")"
+
+nested_cache_fixture nested-sibling
+nested_sibling_dir=$nested_cache_root/nested-sibling
+printf 'local draft\n' >"$nested_sibling_dir/src/draft.txt"
+nested_sibling_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nested_sibling_dir" 2>&1)
+_assert_contains "an untracked source sibling blocks both nested caches" \
+  "worktree has hidden local content: $nested_sibling_dir" "$nested_sibling_output"
+_assert_eq "source sibling remains present" 'local draft' \
+  "$(cat "$nested_sibling_dir/src/draft.txt")"
+_assert_eq "source sibling prevents tagged-cache pruning" cache \
+  "$(cat "$nested_sibling_dir/src/.ruff_cache/data")"
+_assert_eq "source sibling prevents Python cache pruning" bytecode \
+  "$(cat "$nested_sibling_dir/src/__pycache__/module.cpython-314.pyc")"
+
+nested_cache_fixture symlink-bytecode
+symlink_bytecode_dir=$nested_cache_root/symlink-bytecode
+outside_bytecode_dir=$(_tmpdir)
+printf 'outside data\n' >"$outside_bytecode_dir/local"
+unlink "$symlink_bytecode_dir/src/__pycache__/module.cpython-314.pyc"
+ln -s "$outside_bytecode_dir/local" \
+  "$symlink_bytecode_dir/src/__pycache__/module.cpython-314.pyc"
+symlink_bytecode_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$symlink_bytecode_dir" 2>&1)
+_assert_contains "a bytecode-shaped symlink is protected" \
+  "worktree has hidden local content: $symlink_bytecode_dir" "$symlink_bytecode_output"
+_assert_eq "the outside file behind a bytecode-shaped symlink is untouched" 'outside data' \
+  "$(cat "$outside_bytecode_dir/local")"
+
+nested_cache_fixture nested-repository
+nested_repository_dir=$nested_cache_root/nested-repository
+git init --quiet "$nested_repository_dir/src/.ruff_cache/other-repo"
+nested_repository_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nested_repository_dir" 2>&1)
+_assert_contains "a repository inside a tagged nested cache blocks cleanup" \
+  "worktree has hidden local content: $nested_repository_dir" "$nested_repository_output"
+_assert_eq "a nested repository prevents neighboring bytecode pruning" bytecode \
+  "$(cat "$nested_repository_dir/src/__pycache__/module.cpython-314.pyc")"
+
+nested_cache_fixture nul-cache-tag
+nul_cache_dir=$nested_cache_root/nul-cache-tag
+printf 'Signa\000ture: 8a477f597d28d172789f06886806bc55' \
+  >"$nul_cache_dir/.ruff_cache/CACHEDIR.TAG"
+nul_cache_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nul_cache_dir" 2>&1)
+_assert_contains "NUL bytes cannot masquerade as the exact signature" \
+  "worktree has hidden local content: $nul_cache_dir" "$nul_cache_output"
+_assert_eq "a malformed marker prevents neighboring bytecode pruning" bytecode \
+  "$(cat "$nul_cache_dir/src/__pycache__/module.cpython-314.pyc")"
+
+# Test the Linux mount-table predicate without needing to mount anything in
+# fixtures. Both tagged caches and bytecode delegate to this guard.
+check_cache_mountinfo() (
+  # The library has its own ShellCheck entry. Keep its locals out of the
+  # fixture's analysis because this source runs in a test-only subshell.
+  # shellcheck source=/dev/null
+  . "$ROOT/lib/git-tools-cleanup.sh"
+  _gt_cleanup_cache_mountinfo_safe '/work tree' "/work tree/src/cache"
+)
+for mounted in '/work\040tree/src' '/work\040tree/src/cache' '/work\040tree/src/cache/child'; do
+  mount_status=0
+  printf '6 5 0:2 / %s rw - ext4 root rw\n' "$mounted" |
+    check_cache_mountinfo || mount_status=$?
+  _assert_eq "a mount at $mounted protects a cache" 1 "$mount_status"
+done
+mount_status=0
+printf '%s\n' '5 1 0:2 / /work\040tree rw - ext4 root rw' \
+  '6 5 0:2 / /work\040tree/src/cache-other rw - ext4 root rw' |
+  check_cache_mountinfo || mount_status=$?
+_assert_eq "the checkout filesystem and sibling mounts do not block a cache" 0 "$mount_status"
 
 # Repository owners can opt additional top-level entries into pruning. Keep the
 # policy local to this repository so a user's global config cannot silently

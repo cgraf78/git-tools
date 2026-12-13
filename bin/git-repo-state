@@ -177,7 +177,7 @@ _try_pr_state() {
     _pr_title <<<"$_view"
   _pr_available=true
 
-  _checks=$(gt_pr_checks_status "$_pr_url" 2>/dev/null || true)
+  _checks=$(gt_pr_checks_status "$_pr_url" "$_pr_head_oid" 2>/dev/null || true)
   if [[ -n "$_checks" ]]; then
     _pr_checks=$(gt_checks_ready_state "$_checks")
   fi

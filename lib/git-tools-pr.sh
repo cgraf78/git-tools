@@ -808,11 +808,16 @@ gt_find_pr_head_remote() {
   GT_PR_HEAD_REMOTE_URL=$match_url
 }
 
-# @brief Print a pull request's checks as none, fail, pending, or pass.
+# @brief Print a pull request's checks as none, no-ci, fail, pending, or pass.
+# @param $1 Pull request target. @param $2 Optional head commit OID the caller
+# will act on.
 # When this token may not read the checks, judges them through the Actions API
-# instead (see _gt_pr_checks_actions_status).
+# instead (see _gt_pr_checks_actions_status). `no-ci` replaces `none` only when
+# a head OID is given, GitHub itself answered (never after the Actions API
+# fallback, which cannot see every check), and the repository runs no CI for
+# that head (see _gt_pr_checks_no_ci).
 gt_pr_checks_status() {
-  local target="$1"
+  local target="$1" head="${2:-}"
   local output status fallback
   local -a args=(checks)
   # shellcheck disable=SC2016 # `$buckets` is jq state inside gh's --jq filter.
@@ -829,26 +834,24 @@ gt_pr_checks_status() {
   status=$?
   set -e
 
-  case "$status" in
-    0 | 8)
+  # gh answers "no checks" either as an empty list or, on some versions, as an
+  # error naming them; both are GitHub's own answer, so both may become no-ci.
+  case "$status:$output" in
+    [08]:* | *:*"no checks reported"*)
+      [[ "$status" == [08] ]] || output=none
+      if [[ "$output" == none && -n "$head" ]] && _gt_pr_checks_no_ci "$target" "$head"; then
+        output=no-ci
+      fi
       printf '%s\n' "$output"
       return 0
       ;;
-    *)
-      case "$output" in
-        *"no checks reported"*)
-          printf 'none\n'
-          return 0
-          ;;
-      esac
-      fallback=0
-      _gt_pr_checks_actions_status "$target" || fallback=$?
-      [[ "$fallback" != 0 ]] || return 0
-      printf '%s\n' "$output" >&2
-      [[ "$fallback" != 1 ]] || return 1
-      return "$status"
-      ;;
   esac
+  fallback=0
+  _gt_pr_checks_actions_status "$target" || fallback=$?
+  [[ "$fallback" != 0 ]] || return 0
+  printf '%s\n' "$output" >&2
+  [[ "$fallback" != 1 ]] || return 1
+  return "$status"
 }
 
 # @brief Judge one pull request's checks through the Actions API when GitHub
@@ -947,6 +950,63 @@ _gt_pr_checks_actions_status() (
   printf '%s\n' "$state"
 )
 
+# @brief Judge, in a subshell, whether a pull request whose checks GitHub
+# reported as none is in a repository that runs no CI for this head.
+# Succeeds only when one snapshot of the pull request and one CI probe agree
+# (gt_pr_no_ci): open, no checks for exactly that head, and no workflow files
+# at the head, base branch tip, or default branch tip. Any failure (a read,
+# the classifier, a head that moved) is silent and fails, leaving `none`.
+# Like _gt_pr_checks_actions_status, the snapshot library, its temporary
+# directory, and the traps that remove it stay out of the caller.
+_gt_pr_checks_no_ci() (
+  target="$1"
+  head="$2"
+  # The snapshot library sets GT_PR_SNAPSHOT_TMP in this same subshell.
+  # shellcheck disable=SC2031
+  trap '[[ -z "${GT_PR_SNAPSHOT_TMP:-}" ]] || rm -rf -- "$GT_PR_SNAPSHOT_TMP"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  case "$target" in
+    http://* | https://*)
+      gt_parse_pr_url "$target" || exit 1
+      number=$GT_PR_URL_NUMBER
+      ;;
+    *)
+      [[ "$target" =~ ^[1-9][0-9]{0,9}$ ]] || exit 1
+      number=$target
+      ;;
+  esac
+  gt_load_current_repo_identity >/dev/null 2>&1 || exit 1
+  if ! declare -F gt_pr_no_ci >/dev/null; then
+    # shellcheck source=lib/git-tools-pr-snapshot.sh
+    . "$_gt_pr_lib_dir/git-tools-pr-snapshot.sh" || exit 1
+  fi
+  # shellcheck disable=SC2034 # read by the snapshot library
+  GT_PR_CALL_TIMEOUT=0
+  # shellcheck disable=SC2034 # read by the snapshot library
+  GT_PR_SNAPSHOT_CHECKS=1
+  gt_pr_snapshot "$GT_PR_CHECKS_JQ" "$number" >/dev/null 2>&1 || exit 1
+  [[ "$GT_PR_RESPONSE_CLASS" == ok ]] || exit 1
+  record=${GT_PR_RESPONSE_BODY%%$'\n'*}
+  [[ "$record" == "pr p00 "* && " $record " == *" num=$number "* ]] || exit 1
+  # Spend no probe on a pull request that cannot be no-ci (merged, closed,
+  # with checks, or judged for another head); gt_pr_no_ci decides it anyway.
+  # Each token on its own: the record's field order is the classifier's.
+  for token in state=OPEN "head=$head" headmatch=yes checks=none zero=-; do
+    [[ " $record " == *" $token "* ]] || exit 1
+  done
+  base=""
+  read -r -a tokens <<<"$record"
+  for token in "${tokens[@]}"; do
+    [[ "$token" != base=* ]] || base=${token#base=}
+  done
+  gt_pr_ci_probe "$head" "$base" >/dev/null 2>&1 || exit 1
+  [[ "$GT_PR_RESPONSE_CLASS" == ok ]] || exit 1
+  gt_pr_no_ci "$record" "${GT_PR_RESPONSE_BODY%%$'\n'*}" "$head"
+)
+
 gt_checks_ready_state() {
   local state="$1"
 
@@ -954,12 +1014,22 @@ gt_checks_ready_state() {
   # `gh --jq`, not on a best-effort parse of rendered JSON. Unknown states fail
   # closed so a GitHub schema/filter change cannot silently approve a PR.
   case "$state" in
-    none | fail | pending | pass)
+    none | no-ci | fail | pending | pass)
       printf '%s\n' "$state"
       ;;
     *)
       gt_die "could not parse pull request check status"
       ;;
+  esac
+}
+
+# @brief Succeed when a checks state lets a pull request land: its checks
+# passed, or its repository runs no CI. Every readiness gate (pr-land,
+# pr-land-stack, pr-ready, pr-stack) asks this one question.
+gt_checks_landable() {
+  case "$1" in
+    pass | no-ci) return 0 ;;
+    *) return 1 ;;
   esac
 }
 

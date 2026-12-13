@@ -5,6 +5,8 @@ set -uo pipefail
 ROOT=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PATH="$ROOT/bin:$PATH"
 export NO_COLOR=1
+# The fake gh's answers for a pull request with no checks (GH_CI_CASE).
+export GH_CI_FAKE="$ROOT/test/lib/fake-gh-no-ci.sh"
 GT_TEST_SYSTEM_PATH=$(printf '%s:%s' \
   "$(dirname "$(type -a -p bash | tail -n 1)")" \
   "$(dirname "$(command -v dirname)")")
@@ -312,6 +314,15 @@ if [[ "$1 $2" == "pr view" ]]; then
       ;;
   esac
   exit 0
+fi
+
+# GH_CI_CASE: the pull request has no checks (see test/lib/fake-gh-no-ci.sh),
+# judged for its own head; merged once the merge ran.
+if [[ -n "${GH_CI_CASE:-}" ]]; then
+  GH_CI_HEAD=${GH_CI_HEAD:-$GH_PR_HEAD_OID}
+  GH_CI_MERGED_FILE=$state_file
+  # shellcheck source=test/lib/fake-gh-no-ci.sh
+  . "${GH_CI_FAKE:?}"
 fi
 
 # GH_CHECKS_CASE: this token may not read the pull request's checks, so
@@ -2830,6 +2841,116 @@ _assert_contains "no jq: the hint names jq" \
   "checks unreadable with this token; install jq to read them through the Actions API" "$nojq_out"
 _assert_contains "no jq: the checks cannot be read" "could not read pull request checks" "$nojq_out"
 _assert_eq "no jq: nothing is merged" "" "$(cat "$nojq_log" 2>/dev/null)"
+
+# --- repositories without CI ---------------------------------------------------
+
+# Land a pull request that has no checks. Args: GH_CI_CASE. Sets noci_rc,
+# noci_out, noci_log (gh calls), and noci_ci (snapshot/probe calls).
+_land_noci() {
+  local case_repo case_remote
+
+  case_repo=$(_tmpdir)
+  case_remote=$(_tmpdir)
+  noci_log=$(_tmpdir)/gh.log
+  noci_ci=$(_tmpdir)/ci.log
+  _init_repo "$case_repo" "$case_remote"
+  noci_landed=$(git -C "$case_repo" rev-parse refs/remotes/origin/feature)
+  noci_rc=0
+  noci_out=$(GH_CI_CASE="$1" GH_LOG="$noci_log" GH_CI_LOG="$noci_ci" \
+    GIT_PR_WATCH_STATE=0 PATH="$bin_dir:$PATH" \
+    _pr_land "$case_repo" 4 2>&1) || noci_rc=$?
+}
+
+_land_noci absent
+_assert_eq "no-ci: a pull request in a repository without CI lands" 0 "$noci_rc"
+_assert_contains "no-ci: the landing says why" \
+  "PR #4 has no checks and its repository runs no CI" "$noci_out"
+_assert_contains "no-ci: the merge stays pinned to the judged head" \
+  "--match-head-commit $noci_landed" "$(cat "$noci_log" 2>/dev/null)"
+_assert_contains "no-ci: the probe asks about the head being landed" \
+  "h00=$noci_landed " "$(cat "$noci_ci")"
+
+_land_noci present
+_assert_eq "no-ci: workflows mean no checks still refuses" 1 "$noci_rc"
+_assert_contains "no-ci: the refusal names none" "PR #4 checks are none" "$noci_out"
+_assert_eq "no-ci: nothing is merged when workflows exist" "" \
+  "$(grep 'pr merge' "$noci_log" 2>/dev/null)"
+
+_land_noci other-head
+_assert_eq "no-ci: a probe of another commit refuses" 1 "$noci_rc"
+_assert_contains "no-ci: another commit's probe leaves none" "PR #4 checks are none" "$noci_out"
+
+_land_noci fail
+_assert_eq "no-ci: a failed probe refuses" 1 "$noci_rc"
+_assert_contains "no-ci: a failed probe leaves none" "PR #4 checks are none" "$noci_out"
+
+# gt_pr_checks_status itself. Args: GH_CI_CASE [head-oid]. Sets noci_status.
+noci_repo=$(_tmpdir)
+noci_remote=$(_tmpdir)
+_init_repo "$noci_repo" "$noci_remote"
+noci_head=$(git -C "$noci_repo" rev-parse refs/remotes/origin/feature)
+noci_status_log=$(_tmpdir)/ci.log
+_noci_status() {
+  : >"$noci_status_log"
+  noci_status=$(cd "$noci_repo" && GH_CI_CASE="$1" GH_CI_CHECKS="${3:-}" \
+    GH_CI_LOG="$noci_status_log" \
+    GH_LOG=/dev/null GH_PR_HEAD_OID="$noci_head" PATH="$bin_dir:$PATH" bash -c '
+      set -euo pipefail
+      . "$1/lib/git-tools-pr.sh"
+      gt_pr_checks_status https://github.test/example/repo/pull/4 "$2"' \
+    _ "$ROOT" "$2" 2>/dev/null) || noci_status="exit $?"
+}
+_noci_status absent "$noci_head"
+_assert_eq "no-ci status: no checks and no workflows is no-ci" no-ci "$noci_status"
+_noci_status absent "$noci_head" json
+_assert_eq "no-ci status: an empty checks list is no-ci too" no-ci "$noci_status"
+_noci_status absent ""
+_assert_eq "no-ci status: without a head it stays none" none "$noci_status"
+_assert_eq "no-ci status: without a head nothing is probed" "" "$(cat "$noci_status_log")"
+_noci_status absent 1111111111111111111111111111111111111111
+_assert_eq "no-ci status: another head than the pull request's stays none" none "$noci_status"
+_noci_status present "$noci_head"
+_assert_eq "no-ci status: workflows keep none" none "$noci_status"
+
+# gt_pr_no_ci and gt_pr_ci_vars directly: each guard on its own.
+_noci_rule() {
+  (
+    # shellcheck source=lib/git-tools-pr.sh
+    . "$ROOT/lib/git-tools-pr.sh" 2>/dev/null
+    # shellcheck source=lib/git-tools-pr-snapshot.sh
+    . "$ROOT/lib/git-tools-pr-snapshot.sh"
+    "$@" >/dev/null 2>&1 && printf yes || printf no
+  )
+}
+noci_oid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+noci_record="pr p03 num=4 state=OPEN mergeable=MERGEABLE mss=CLEAN review=- head=$noci_oid judged=$noci_oid headmatch=yes cross=false am=false checks=none zero=- nchecks=0 ref=feature base=main"
+noci_line="ci p00 head=$noci_oid ci=absent"
+_assert_eq "no-ci rule: open, no checks, probe absent for the head" yes \
+  "$(_noci_rule gt_pr_no_ci "$noci_record" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: a merged pull request is not no-ci" no \
+  "$(_noci_rule gt_pr_no_ci "${noci_record/state=OPEN/state=MERGED}" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: checks for another commit are not proof" no \
+  "$(_noci_rule gt_pr_no_ci "${noci_record/headmatch=yes/headmatch=no}" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: a waiting workflow run is not proof" no \
+  "$(_noci_rule gt_pr_no_ci "${noci_record/zero=-/zero=pending}" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: pending checks are not none" no \
+  "$(_noci_rule gt_pr_no_ci "${noci_record/checks=none/checks=pending}" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: a probe that found workflows" no \
+  "$(_noci_rule gt_pr_no_ci "$noci_record" "${noci_line/absent/present}" "$noci_oid")"
+_assert_eq "no-ci rule: a probe without a line" no \
+  "$(_noci_rule gt_pr_no_ci "$noci_record" "" "$noci_oid")"
+_assert_eq "no-ci rule: an abbreviated head is refused" no \
+  "$(_noci_rule gt_pr_no_ci "$noci_record" "$noci_line" aaaaaaa)"
+_assert_eq "no-ci vars: a full OID and branch build" yes \
+  "$(_noci_rule gt_pr_ci_vars "$noci_oid" main)"
+_assert_eq "no-ci vars: an abbreviated OID is refused" no \
+  "$(_noci_rule gt_pr_ci_vars aaaaaaa main)"
+_assert_eq "no-ci vars: revision syntax in the base is refused" no \
+  "$(_noci_rule gt_pr_ci_vars "$noci_oid" 'main~1')"
+_assert_eq "no-ci vars: an invalid branch name is refused" no \
+  "$(_noci_rule gt_pr_ci_vars "$noci_oid" 'a..b')"
+_assert_eq "no-ci vars: an odd argument count is refused" no \
+  "$(_noci_rule gt_pr_ci_vars "$noci_oid")"
 
 if ((_failures > 0)); then
   printf '%s failure(s)\n' "$_failures" >&2

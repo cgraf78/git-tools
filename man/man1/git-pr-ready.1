@@ -8,7 +8,11 @@ git-pr-ready \- check whether a GitHub pull request is landable
 .SH DESCRIPTION
 .B git pr-ready
 checks whether a GitHub pull request is open, non-draft, conflict-free, and has
-passing checks. Without a target, it uses the pull request for the current
+passing checks, or no checks in a repository that runs no CI (checks
+.BR no-ci ,
+as
+.BR git-pr-land (1)
+describes). Without a target, it uses the pull request for the current
 branch.
 .PP
 Pull request and checks lookups are pinned to the repository derived from the

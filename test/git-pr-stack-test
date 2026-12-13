@@ -5,6 +5,8 @@ set -uo pipefail
 ROOT=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PATH="$ROOT/bin:$PATH"
 export NO_COLOR=1
+# The fake gh's answers for a pull request with no checks (GH_CI_CASE).
+export GH_CI_FAKE="$ROOT/test/lib/fake-gh-no-ci.sh"
 
 _failures=0
 # shellcheck source=test/lib/test-temp.sh
@@ -273,6 +275,12 @@ if [[ "$1 $2" == "pr view" ]]; then
   exit 0
 fi
 
+# GH_CI_CASE: no checks, answered as test/lib/fake-gh-no-ci.sh describes.
+if [[ -n "${GH_CI_CASE:-}" ]]; then
+  # shellcheck source=test/lib/fake-gh-no-ci.sh
+  . "${GH_CI_FAKE:?}"
+fi
+
 if [[ "$1 $2" == "pr checks" ]]; then
   target=${3:-}
   number=${target##*/}
@@ -392,6 +400,19 @@ _assert_contains "qualified URL suffix binds to the returned PR number" \
 result=$(GH_NO_CHECKS_FOR=2 PATH="$bin_dir:$PATH" git -C "$repo" pr-stack 2 --porcelain=v2 2>&1)
 _assert_contains "porcelain includes no-checks state" \
   $'pr\t1\t2\tfeature/a\tfeature/b\tfalse\tchecks none\tnone\thttps://github.test/example/repo/pull/2\t1111111111111111111111111111111111111111\tExample/Repo\tfalse' "$result"
+
+ci_log=$(_tmpdir)/ci.log
+result=$(GH_CI_CASE=absent GH_CI_HEAD=1111111111111111111111111111111111111111 \
+  GH_CI_LOG="$ci_log" PATH="$bin_dir:$PATH" git -C "$repo" pr-stack 2 --porcelain=v2 2>&1)
+_assert_contains "a pull request in a repository without CI is ready" \
+  $'pr\t1\t2\tfeature/a\tfeature/b\ttrue\tready\tno-ci\thttps://github.test/example/repo/pull/2\t1111111111111111111111111111111111111111\t' "$result"
+_assert_contains "the probe asks about each pull request's own head" \
+  "h00=1111111111111111111111111111111111111111 " "$(cat "$ci_log")"
+
+result=$(GH_CI_CASE=present GH_CI_HEAD=1111111111111111111111111111111111111111 \
+  PATH="$bin_dir:$PATH" git -C "$repo" pr-stack 2 --porcelain=v2 2>&1)
+_assert_contains "no checks with workflows are not ready" \
+  $'pr\t1\t2\tfeature/a\tfeature/b\tfalse\tchecks none\tnone\t' "$result"
 
 sha256_result=$(GH_STACK_CASE=sha256-head-oid PATH="$bin_dir:$PATH" \
   git -C "$repo" pr-stack 2 --porcelain=v2 2>&1)

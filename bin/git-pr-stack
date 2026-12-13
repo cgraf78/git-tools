@@ -221,7 +221,7 @@ _record_ready() {
   local record="$1"
   local checks checks_state
 
-  checks=$(gt_pr_checks_status "$(_url "$record")") || return 1
+  checks=$(gt_pr_checks_status "$(_url "$record")" "$(_head_oid "$record")") || return 1
   checks_state=$(gt_checks_ready_state "$checks")
 
   if [[ "$(_state "$record")" != "OPEN" ]]; then
@@ -230,7 +230,7 @@ _record_ready() {
     printf 'false\tdraft\t%s\n' "$checks_state"
   elif [[ "$(_merge_state "$record")" != "CLEAN" ]]; then
     printf 'false\tmerge state %s\t%s\n' "$(_merge_state "$record")" "$checks_state"
-  elif [[ "$checks_state" != "pass" ]]; then
+  elif ! gt_checks_landable "$checks_state"; then
     printf 'false\tchecks %s\t%s\n' "$checks_state" "$checks_state"
   else
     printf 'true\tready\t%s\n' "$checks_state"

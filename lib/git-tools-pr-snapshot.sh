@@ -114,6 +114,7 @@ EOF
 #   pr <alias> num=<n> state=<E> mergeable=<E> mss=<E> review=<E> head=<oid>
 #      judged=<oid> headmatch=<yes|no> cross=<true|false> am=<true|false>
 #      checks=<verdict> zero=<-|pending|approval|fail> nchecks=<n> ref=<ref>
+#      base=<ref>
 #   chk <alias> class=<fail|cancel> running=<y|n|-> req=<yes|no>
 #       kind=<actions|app|status> id=<n> done=<iso> name=<json>
 #   suite <alias> conclusion=<E> workflow=<json>
@@ -232,7 +233,7 @@ def dkey:
    elif any($zero[]; .z == "approval") then "approval"
    elif any($zero[]; .z == "pending") then "pending" else "-" end) as $zv
 | ($c.oid // null | oid) as $judged
-| "pr \($alias) num=\($p.number | int) state=\($p.state | enum) mergeable=\($p.mergeable | enum) mss=\($p.mergeStateStatus | enum) review=\($p.reviewDecision | enum) head=\($p.headRefOid | oid) judged=\($judged) headmatch=\(if $judged != "-" and $judged == ($p.headRefOid | oid) then "yes" else "no" end) cross=\($p.isCrossRepository == true) am=\($p.autoMergeRequest != null) checks=\($verdict) zero=\($zv) nchecks=\($checks | length) ref=\($p.headRefName | ref)",
+| "pr \($alias) num=\($p.number | int) state=\($p.state | enum) mergeable=\($p.mergeable | enum) mss=\($p.mergeStateStatus | enum) review=\($p.reviewDecision | enum) head=\($p.headRefOid | oid) judged=\($judged) headmatch=\(if $judged != "-" and $judged == ($p.headRefOid | oid) then "yes" else "no" end) cross=\($p.isCrossRepository == true) am=\($p.autoMergeRequest != null) checks=\($verdict) zero=\($zv) nchecks=\($checks | length) ref=\($p.headRefName | ref) base=\($p.baseRefName | ref)",
   ($failing[]
    | "chk \($alias) class=\(.b) running=\(if .early then "y" elif kind == "status" then "-" else "n" end) req=\(if .isRequired == true then "yes" else "no" end) kind=\(kind) id=\(.databaseId // null | int) done=\((.completedAt // .createdAt // null) | iso) name=\((.name // .context // "") | clean)"),
   ($zero[] | select(.z == "fail")
@@ -619,6 +620,180 @@ gt_pr_snapshot() {
   gt_pr_snapshot_argv "$(gt_pr_snapshot_query $#)" "$jq_program" \
     "${GT_PR_SNAPSHOT_VARS[@]}"
   gt_pr_snapshot_call
+}
+
+# --- repositories without CI -------------------------------------------------
+#
+# A pull request in a repository that runs no CI has no checks, ever, and
+# waiting for them only stalls. The CI probe tells that case apart from checks
+# that have not registered yet, by looking for workflow files: GitHub Actions
+# runs only workflows under `.github/workflows`, read from the merge of the
+# head into the base branch (pull_request) or from the default branch
+# (pull_request_target, workflow_run, comment and status events). So the
+# probe asks, for the head commit, the base branch tip, and the default branch
+# tip, whether `.github/workflows` exists.
+#
+# `repository.object(expression:)` answers null for a missing path without an
+# error (unlike `Commit.file(path:)`, which raises NOT_FOUND). It also answers
+# null for a path under a symlinked `.github`, so `.github` itself must be
+# absent or a real directory. Required checks need no query of their own: one
+# that never reports keeps the merge state BLOCKED, and callers that land or
+# report done also require a CLEAN merge state.
+#
+# Callers treat anything but `absent` (a failed read, GraphQL errors, an
+# unexpected shape, an unresolved commit) as unknown, which keeps their
+# behavior for "no checks yet": the probe can only ever fail closed.
+
+# CI that runs without workflow files (an external CI service, a checks app,
+# CodeQL default setup) usually also reports on branch pushes, so any check or
+# status on the base or default branch tip counts as CI too. A pull request
+# probed right after a push, before such CI has reported on it, still fails
+# closed this way.
+_GT_PR_CI_TIP_ACTIVITY='... on Commit { statusCheckRollup { state } checkSuites(first: 1) { totalCount } }'
+
+# @brief Print the CI probe GraphQL query for a chunk of pull requests.
+# @param $1 Number of pull requests in the chunk.
+# Every commit and path expression is a string variable built by
+# gt_pr_ci_vars; nothing is interpolated into the query text. The default
+# branch tip (`HEAD`) is the same for every pull request, so it is asked once.
+# shellcheck disable=SC2016 # GraphQL variables, not shell expansions.
+gt_pr_ci_query() {
+  local count="$1" i n
+
+  printf 'query PrCiProbe($owner: String!, $name: String!'
+  for ((i = 0; i < count; i++)); do
+    n=$(printf '%02d' "$i")
+    printf ', $h%s: String!, $hw%s: String!, $hg%s: String!' "$n" "$n" "$n"
+    printf ', $b%s: String!, $bw%s: String!, $bg%s: String!' "$n" "$n" "$n"
+  done
+  printf ') {\n  repository(owner: $owner, name: $name) {\n'
+  printf '    d: object(expression: "HEAD") { __typename oid %s }\n' "$_GT_PR_CI_TIP_ACTIVITY"
+  printf '    dw: object(expression: "HEAD:.github/workflows") { __typename }\n'
+  printf '    dg: object(expression: "HEAD:.github") { __typename }\n'
+  for ((i = 0; i < count; i++)); do
+    n=$(printf '%02d' "$i")
+    printf '    h%s: object(expression: $h%s) { __typename oid }\n' "$n" "$n"
+    printf '    hw%s: object(expression: $hw%s) { __typename }\n' "$n" "$n"
+    printf '    hg%s: object(expression: $hg%s) { __typename }\n' "$n" "$n"
+    printf '    b%s: object(expression: $b%s) { __typename oid %s }\n' "$n" "$n" \
+      "$_GT_PR_CI_TIP_ACTIVITY"
+    printf '    bw%s: object(expression: $bw%s) { __typename }\n' "$n" "$n"
+    printf '    bg%s: object(expression: $bg%s) { __typename }\n' "$n" "$n"
+  done
+  printf '  }\n}\n'
+}
+
+# @brief Build the CI probe's variable assignments into GT_PR_CI_VARS.
+# @param $@ Pairs of head commit OID and base branch name, one per pull
+# request. Returns 1 unless every OID is a full SHA-1 or SHA-256 hex OID and
+# every branch name is a valid one: GitHub's expressions also accept
+# abbreviated OIDs and revision syntax, which must never stand in for the
+# commit asked about. Values go in with -f, so gh never converts or reads them
+# as a file.
+gt_pr_ci_vars() {
+  local i=0 head base n
+
+  GT_PR_CI_VARS=()
+  (($# > 0 && $# % 2 == 0)) || return 1
+  while (($# > 0)); do
+    head=$1 base=$2
+    shift 2
+    [[ "$head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+    [[ "$base" =~ ^[A-Za-z0-9._/+=@,-]{1,255}$ ]] || return 1
+    git check-ref-format "refs/heads/$base" >/dev/null 2>&1 || return 1
+    n=$(printf '%02d' "$i")
+    GT_PR_CI_VARS+=(-f "h$n=$head" -f "hw$n=$head:.github/workflows"
+      -f "hg$n=$head:.github" -f "b$n=refs/heads/$base"
+      -f "bw$n=refs/heads/$base:.github/workflows"
+      -f "bg$n=refs/heads/$base:.github")
+    i=$((i + 1))
+  done
+}
+
+# The CI probe classifier: one line per pull request in the chunk,
+#
+#   ci <alias> head=<oid> ci=<absent|present|unknown>
+#
+# `absent` needs the head, base tip, and default tip each resolved to a commit
+# with no `.github/workflows` and a `.github` that is absent or a directory,
+# and the two tips with no checks or statuses of their own. `present` means a
+# workflow path or tip checks exist on a resolved commit; `unknown` covers
+# anything else (an unresolved commit, a non-directory `.github`, a field
+# missing from the response). The caller compares <oid> with the head it asked
+# about.
+# shellcheck disable=SC2016,SC2034 # jq variables; consumed by callers.
+GT_PR_CI_JQ='
+def oid: if type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$") then . else "-" end;
+def commit: type == "object" and .__typename == "Commit" and (.oid | oid) != "-";
+def counted: has("statusCheckRollup") and (.checkSuites.totalCount | type == "number");
+def active: .statusCheckRollup != null or .checkSuites.totalCount > 0;
+def ci($r; $c; $w; $g; $tip):
+  if ($r | has($c) and has($w) and has($g) | not) then "unknown"
+  elif ($r[$c] | commit | not) then "unknown"
+  elif $r[$w] != null then "present"
+  elif $tip and ($r[$c] | counted | not) then "unknown"
+  elif $tip and ($r[$c] | active) then "present"
+  elif $r[$g] == null or ($r[$g] | type == "object" and .__typename == "Tree") then "absent"
+  else "unknown" end;
+.data.repository as $r
+| ci($r; "d"; "dw"; "dg"; true) as $default
+| $r | keys[] | select(test("^h[0-9]{2}$")) | .[1:] as $n
+| [ci($r; "h" + $n; "hw" + $n; "hg" + $n; false),
+   ci($r; "b" + $n; "bw" + $n; "bg" + $n; true), $default] as $all
+| "ci p\($n) head=\(($r["h" + $n] // {}).oid // null | oid) ci=\(
+    if all($all[]; . == "absent") then "absent"
+    elif any($all[]; . == "present") then "present"
+    else "unknown" end)"
+'
+
+# @brief Run the CI probe for one chunk of pull requests.
+# @param $@ Pairs of head commit OID and base branch name (see gt_pr_ci_vars).
+# Classifies the response into the GT_PR_RESPONSE_* globals like
+# gt_pr_snapshot. Returns 1 only when an argument is invalid or no temporary
+# file could be created.
+gt_pr_ci_probe() {
+  gt_pr_ci_vars "$@" || return 1
+  gt_pr_snapshot_argv "$(gt_pr_ci_query $(($# / 2)))" "$GT_PR_CI_JQ" \
+    "${GT_PR_CI_VARS[@]}"
+  gt_pr_snapshot_call
+}
+
+# @brief Decide from one snapshot record and its probe line whether a pull
+# request is in a repository without CI.
+# @param $1 The `pr` record (GT_PR_CHECKS_JQ). @param $2 The probe's `ci`
+# line for the same pull request (GT_PR_CI_JQ; callers pick it by the probe's
+# own alias, which need not match the snapshot's). @param $3 The head commit
+# the caller will act on.
+# Succeeds only for an open pull request whose checks GitHub reported as none
+# (no check runs, statuses, or waiting zero-run workflow) for that same head,
+# and whose probe says `absent` for that head. Merge state is the caller's to
+# judge.
+gt_pr_no_ci() {
+  local record="$1" line="$2" expected="$3" token
+  local state="" headmatch="" verdict="" zero="" head="" ci_head="" ci=""
+  local -a tokens=()
+
+  [[ "$expected" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  [[ "$record" == "pr p"[0-9][0-9]" "* && "$line" == "ci p"[0-9][0-9]" "* ]] || return 1
+  read -r -a tokens <<<"$record"
+  for token in "${tokens[@]}"; do
+    case "$token" in
+      state=*) state=${token#state=} ;;
+      headmatch=*) headmatch=${token#headmatch=} ;;
+      checks=*) verdict=${token#checks=} ;;
+      zero=*) zero=${token#zero=} ;;
+      head=*) head=${token#head=} ;;
+    esac
+  done
+  [[ "$state:$headmatch:$verdict:$zero:$head" == "OPEN:yes:none:-:$expected" ]] || return 1
+  read -r -a tokens <<<"$line"
+  for token in "${tokens[@]}"; do
+    case "$token" in
+      head=*) ci_head=${token#head=} ;;
+      ci=*) ci=${token#ci=} ;;
+    esac
+  done
+  [[ "$ci:$ci_head" == "absent:$expected" ]]
 }
 
 # Resolves a head branch to one pull request number from this repository: the

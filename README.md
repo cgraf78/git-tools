@@ -66,7 +66,7 @@ Every command has `-h` usage text and a man page (`git pr-land --help`).
 | Pull requests | [`git pr-open`](#git-pr-open) | Push the current branch and create a pull request without prompts |
 | | [`git pr-submit`](#git-pr-submit) | Turn commits made on the default branch into a pull request with auto-merge queued |
 | | [`git pr-checks`](#git-pr-checks) | Summarize a pull request's checks |
-| | [`git pr-ready`](#git-pr-ready) | Check whether a pull request is open, non-draft, conflict-free, and green |
+| | [`git pr-ready`](#git-pr-ready) | Check whether a pull request is open, non-draft, conflict-free, and green (or in a repository without CI) |
 | | [`git pr-watch`](#git-pr-watch) | Report whether pull requests are done, need action, or are pending; optionally wait |
 | | [`git pr-land`](#git-pr-land) | Verify and merge one ready pull request, then sync the local base |
 | Stacks | [`git pr-stack`](#git-pr-stack) | Discover the linear stack connected to a pull request |
@@ -89,7 +89,8 @@ The sections below are the full reference for each command.
 ### `git pr-ready`
 
 Checks whether a GitHub pull request is open, non-draft, conflict-free, and has
-passing checks.
+passing checks, or no checks in a repository that runs no CI (`no-ci`, as in
+`git pr-land`).
 
 ```sh
 git pr-ready
@@ -124,8 +125,12 @@ when checks fail, are cancelled, or are missing.
 
 ### `git pr-watch`
 
-Reports whether one or more GitHub pull requests are done (checks green, or
-merged), need action, or are still pending, with one exit status for the set.
+Reports whether one or more GitHub pull requests are done (checks green, no CI,
+or merged), need action, or are still pending, with one exit status for the set.
+A pull request with no checks in a repository that runs no CI (no
+`.github/workflows` at its head, base branch, or default branch, and no checks
+on either branch tip) is done with reason `no-ci` once its merge state is
+`CLEAN`, instead of stalling on `no-checks`.
 
 ```sh
 git pr-watch
@@ -386,6 +391,14 @@ git pr-land 123 --keep-branch
 
 The default merge method is `squash`. The command refuses draft PRs, merge
 conflicts, non-passing checks, and local base branches that cannot fast-forward.
+A PR with no checks lands only when its repository runs no CI for the head
+being landed (no `.github/workflows` at that head, the base branch, or the
+default branch, and no checks on either branch tip), with a note saying so.
+CI that runs without workflow files, is not required, and reports on neither
+branch tip is not seen. Anything that puts checks on a branch tip (GitHub
+Pages built from a branch, Dependabot version updates, an installed checks
+app) counts as CI, so such a repository's PRs with no checks are refused as
+before.
 Right after a sibling PR lands, GitHub reports the merge state as `UNKNOWN` for
 a while, so the command reads it again for up to 30 seconds. A PR that is behind
 its base is refused with `next:` lines naming the `gh pr update-branch` command

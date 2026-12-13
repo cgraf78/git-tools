@@ -188,6 +188,15 @@ elif [[ "$query" == *PrWatchBranch* ]]; then
   printf '%s\n' "$m" >"$dir/bn"
   base="$dir/branch"
   [[ ! -e "$dir/branch-$m.json" && ! -e "$dir/branch-$m.status" ]] || base="$dir/branch-$m"
+elif [[ "$query" == *PrCiProbe* ]]; then
+  # CI probes have their own fixtures, ci-<m> for the m-th probe else ci, so
+  # snapshot calls keep their numbers. Without one the probe fails (an empty
+  # body), which callers read as unknown: today's "no checks yet".
+  m=$(($(cat "$dir/cn" 2>/dev/null || printf 0) + 1))
+  printf '%s\n' "$m" >"$dir/cn"
+  printf '%s\n' "$*" >>"$dir/ci-args"
+  base="$dir/ci"
+  [[ ! -e "$dir/ci-$m.json" && ! -e "$dir/ci-$m.status" ]] || base="$dir/ci-$m"
 else
   n=$(($(cat "$dir/n" 2>/dev/null || printf 0) + 1))
   printf '%s\n' "$n" >"$dir/n"
@@ -2879,6 +2888,253 @@ _scenario
 _serve 1 "$(_response "$(_green_pr 12 '{"mergeStateStatus":"UNSTABLE"}')")"
 _watch 12
 _assert_contains "readable checks passed under UNSTABLE stay green" "pr=12 state=done reason=green" "$out"
+
+# --- repositories without CI ---------------------------------------------------
+
+_CI_TIP=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+# A CI probe response for one pull request. Args: head-workflows base-workflows
+# default-workflows [head-oid] [head-.github] [overrides]: each workflows
+# argument is none (no .github/workflows) or tree; head-.github is none, tree,
+# or blob; overrides is a JSON object merged into the repository (a key set to
+# null there is an unresolved object).
+_ci_body() {
+  local extra=${6:-}
+
+  [[ -n "$extra" ]] || extra='{}'
+  jq -cn --arg hw "$1" --arg bw "$2" --arg dw "$3" --arg head "${4:-$HEAD}" \
+    --arg hg "${5:-none}" --arg tip "$_CI_TIP" --argjson extra "$extra" '
+    def obj($t): if $t == "none" then null elif $t == "tree" then {__typename: "Tree"}
+      else {__typename: "Blob"} end;
+    def quiet: {__typename: "Commit", oid: $tip, statusCheckRollup: null,
+      checkSuites: {totalCount: 0}};
+    {data: {repository: ({
+      d: quiet, dw: obj($dw), dg: null,
+      h00: {__typename: "Commit", oid: $head}, hw00: obj($hw), hg00: obj($hg),
+      b00: quiet, bw00: obj($bw), bg00: null} * $extra)}}'
+}
+
+# Serve a CI probe response as probe M (or every probe when M is "all").
+_serve_ci() {
+  local m="$1" body="$2" name
+
+  name=ci-$m
+  [[ "$m" != all ]] || name=ci
+  printf '%s\n' "$body" >"$FAKE_GH_DIR/$name.json"
+}
+
+_probes() {
+  cat "$FAKE_GH_DIR/cn" 2>/dev/null || printf 0
+}
+
+_state_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_eq "no checks in a repository without CI exits zero" 0 "$status"
+_assert_contains "no-ci record" "pr=12 state=done reason=no-ci head=aaaaaaaaaaaa" "$out"
+_assert_contains "no-ci result" "result: 0 reason=no-ci prs=12" "$out"
+_assert_eq "no-ci is recorded as green, as the done-record contract lists" \
+  "$HEAD green" "$(_done_record "$_state/done/example_repo_12")"
+_assert_contains "the probe asks about the head commit" "h00=$HEAD" "$(cat "$FAKE_GH_DIR/ci-args")"
+_assert_contains "the probe asks about the base branch tip" "b00=refs/heads/main" "$(cat "$FAKE_GH_DIR/ci-args")"
+_assert_contains "the probe pins the host" "--hostname github.test" "$(cat "$FAKE_GH_DIR/ci-args")"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body tree none none)"
+_watch 12
+_assert_contains "workflows at the head keep waiting for checks" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none tree none)"
+_watch 12
+_assert_contains "workflows on the base branch keep waiting for checks" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none tree)"
+_watch 12
+_assert_contains "workflows on the default branch keep waiting for checks" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none "$HEAD" blob)"
+_watch 12
+_assert_contains "a .github that is not a directory is not proof of no CI" \
+  "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none cccccccccccccccccccccccccccccccccccccccc)"
+_watch 12
+_assert_contains "a probe of another commit is not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+printf '{"errors":[{"type":"FORBIDDEN","message":"no"}]}\n' >"$FAKE_GH_DIR/ci.json"
+_watch 12
+_assert_eq "a refused probe keeps today's exit status" 8 "$status"
+_assert_contains "a refused probe keeps waiting for checks" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeStateStatus":"BLOCKED","reviewDecision":"REVIEW_REQUIRED"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_contains "no CI under a blocked merge state is not done" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN"}')")"
+_serve 2 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_eq "no CI after the merge state settles exits zero" 0 "$status"
+_assert_contains "an UNKNOWN merge state, then CLEAN, ends no-ci" "pr=12 state=done reason=no-ci" "$out"
+_assert_eq "it took two checks" 2 "$(_calls)"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci 2 "$(_ci_body none none none)"
+_wait_watch 12
+_assert_eq "a probe that fails once, then answers, ends no-ci" 0 "$status"
+_assert_contains "the retried probe decides" "pr=12 state=done reason=no-ci" "$out"
+_assert_eq "the failed probe was not cached" 2 "$(_probes)"
+
+_scenario
+_serve 1 "$(_response "$(_green_pr 12)")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_eq "pull requests with checks are not probed" 0 "$(_probes)"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"state":"MERGED","mergeable":"UNKNOWN"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_eq "merged pull requests are not probed" 0 "$(_probes)"
+
+# CI without workflow files that reports on branch pushes.
+for _tip_case in \
+  'default tip statuses|{"d":{"statusCheckRollup":{"state":"SUCCESS"}}}' \
+  'default tip check suites|{"d":{"checkSuites":{"totalCount":1}}}' \
+  'base tip statuses|{"b00":{"statusCheckRollup":{"state":"PENDING"}}}' \
+  'base tip check suites|{"b00":{"checkSuites":{"totalCount":2}}}'; do
+  _scenario
+  _serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+  _serve_ci all "$(_ci_body none none none "$HEAD" none "${_tip_case#*|}")"
+  _watch 12
+  _assert_contains "${_tip_case%%|*} mean CI runs here" "pr=12 state=pending reason=no-checks-grace" "$out"
+done
+
+# Anything the probe cannot prove keeps waiting for checks.
+for _unresolved in 'unresolved head|{"h00":null}' 'deleted base branch|{"b00":null}' \
+  'unresolved default branch|{"d":null}' 'base tip of another type|{"b00":{"__typename":"Tree"}}'; do
+  _scenario
+  _serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+  _serve_ci all "$(_ci_body none none none "$HEAD" none "${_unresolved#*|}")"
+  _watch 12
+  _assert_contains "${_unresolved%%|*}: not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+done
+
+# Tip objects missing the activity fields cannot show the tips are quiet.
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none | jq -c 'del(.data.repository.d.checkSuites)')"
+_watch 12
+_assert_contains "a tip without its check suites is not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeable":"UNKNOWN"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_contains "no CI that never becomes mergeable stalls" "pr=12 state=stall reason=no-checks" "$out"
+_assert_contains "the stall names the mergeability" \
+  "action: pr=12 no checks, and the repository runs no CI, but GitHub reports it UNKNOWN" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeStateStatus":"BEHIND"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_contains "a BEHIND no-CI stall names the state alone" \
+  "action: pr=12 no checks, and the repository runs no CI, but the merge state is BEHIND" "$out"
+_assert_not_contains "a BEHIND no-CI stall does not blame a review" "a review or a required check" "$out"
+
+# The classifier's real record carries every token the no-CI rule reads, in
+# whatever order, so the fake gh fragment's hand-written record stays true.
+_record=$(_response "$(_pr 12 "[]" "[]")" | jq -r "$(
+  # shellcheck source=lib/git-tools-pr.sh
+  . "$ROOT/lib/git-tools-pr.sh" 2>/dev/null
+  # shellcheck source=lib/git-tools-pr-snapshot.sh
+  . "$ROOT/lib/git-tools-pr-snapshot.sh"
+  printf '%s' "$GT_PR_CHECKS_JQ"
+)")
+for _token in state=OPEN "head=$HEAD" headmatch=yes checks=none zero=- base=main; do
+  _assert_contains "a no-checks record carries $_token" " $_token" " $_record "
+done
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none | jq -c 'del(.data.repository.hw00)')"
+_watch 12
+_assert_contains "a response missing a path is not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+# Several pull requests in one chunk: the probe numbers only those it asks
+# about (13 and 15), so p00 and p01 must map back to them, not to 12 and 13.
+_scenario
+_serve 1 "$(_response "$(_green_pr 12)" "$(_pr 13 "[]" "[]")" "$(_pr 14 "[]" "[]")" "$(_pr 15 "[]" "[]")")"
+_ci_multi=$(jq -cn --arg h "$HEAD" --arg tip "$_CI_TIP" '
+  def quiet: {__typename: "Commit", oid: $tip, statusCheckRollup: null, checkSuites: {totalCount: 0}};
+  {data: {repository: {d: quiet, dw: null, dg: null,
+    h00: {__typename: "Commit", oid: $h}, hw00: null, hg00: null, b00: quiet, bw00: null, bg00: null,
+    h01: {__typename: "Commit", oid: $h}, hw01: {__typename: "Tree"}, hg01: null, b01: quiet, bw01: null, bg01: null,
+    h02: {__typename: "Commit", oid: $h}, hw02: null, hg02: null, b02: quiet, bw02: null, bg02: null}}}')
+_serve_ci all "$_ci_multi"
+_watch 12 13 14 15
+_assert_contains "a chunk: the green pull request stays green" "pr=12 state=done reason=green" "$out"
+_assert_contains "a chunk: the first probed pull request is no-ci" "pr=13 state=done reason=no-ci" "$out"
+_assert_contains "a chunk: the one with workflows keeps waiting" "pr=14 state=pending reason=no-checks-grace" "$out"
+_assert_contains "a chunk: the last probed pull request is no-ci" "pr=15 state=done reason=no-ci" "$out"
+_assert_eq "a chunk is probed in one query" 1 "$(_probes)"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeStateStatus":"HAS_HOOKS"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_contains "no CI under HAS_HOOKS is done" "pr=12 state=done reason=no-ci" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"autoMergeRequest":{"enabledAt":"2026-10-15T14:00:00Z"}}')")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_contains "no CI with auto-merge on waits for the merge" "pr=12 state=pending reason=merge-waiting" "$out"
+
+_state_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_eq "a waiting no-ci run records its exit" "0 done no-ci epoch" \
+  "$(_exit_record "$_state/exited/example_repo_12")"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeStateStatus":"BLOCKED","reviewDecision":"REVIEW_REQUIRED"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_contains "no CI blocked past the grace stalls" "pr=12 state=stall reason=no-checks" "$out"
+_assert_contains "the stall names the merge state, not a missing workflow" \
+  "action: pr=12 no checks, and the repository runs no CI, but the merge state is BLOCKED" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_contains "the probe pins the repository" "-f owner=example -f name=repo" "$(cat "$FAKE_GH_DIR/ci-args")"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs)"
+_rest "status-$HEAD" "$(_statuses)"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_eq "checks read through the Actions API are never probed" 0 "$(_probes)"
 
 # --- time conversion ---------------------------------------------------------
 

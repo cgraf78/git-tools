@@ -217,9 +217,9 @@ else
   umask 077
   _cleanup_file_two=$(mktemp \
     "${TMPDIR:-/tmp}/git-pr-submit.XXXXXX") || {
-    umask "$_old_umask"
-    gt_die "could not create a temporary edited PR description"
-  }
+      umask "$_old_umask"
+      gt_die "could not create a temporary edited PR description"
+    }
   umask "$_old_umask"
   git stripspace <"$_cleanup_file" >"$_cleanup_file_two" ||
     gt_die "could not normalize the edited PR text"

@@ -630,12 +630,12 @@ _assert_contains "hostile name keeps the field structure" 'check pr=12 required=
 _assert_contains "quotes in a name are escaped" '\" required=no job=1' "$_check_line"
 _assert_eq "hostile name stays on one line" 1 "$(printf '%s\n' "$out" | grep -c '^check ')"
 _assert_eq "no injected next line" 0 "$(printf '%s\n' "$out" | grep -c '^next: rm')"
-if printf '%s' "$out" | LC_ALL=C grep -q $'[\001-\010\013-\037\177]'; then
+if LC_ALL=C grep -q $'[\001-\010\013-\037\177]' <<<"$out"; then
   _fail "output has no control characters"
 else
   _pass "output has no control characters"
 fi
-if printf '%s' "$out" | LC_ALL=C grep -q $'\xe2\x80[\x8b\xae]'; then
+if LC_ALL=C grep -q $'\xe2\x80[\x8b\xae]' <<<"$out"; then
   _fail "output has no bidi or zero-width characters"
 else
   _pass "output has no bidi or zero-width characters"
@@ -2101,9 +2101,9 @@ _serve 2 "$(_response "$(_green_pr 12)")"
 printf '1000\n' >"$_clock"
 GIT_TOOLS_TEST_PR_WATCH_CLOCK="$_clock" PATH="$bin_dir:$PATH" \
   git -C "$repo" pr-watch --wait 12 2>/dev/null | (
-  exec 0<&-
-  exit 0
-)
+    exec 0<&-
+    exit 0
+  )
 _assert_eq "a finished run with no output reader keeps its status" 0 "${PIPESTATUS[0]}"
 _assert_eq "a finished run with no output reader records its exit" "0 done green epoch" \
   "$(_exit_record "$_state/exited/example_repo_12")"

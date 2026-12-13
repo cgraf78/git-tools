@@ -16,7 +16,12 @@ is unavailable or unauthenticated, local repository state is still reported and
 pull request fields are left empty.
 .PP
 When GitHub data is available, view and checks queries are pinned to the current
-checkout repository rather than ambient GitHub CLI routing.
+checkout repository rather than ambient GitHub CLI routing. The pull request's
+checks read none, no-ci, fail, pending, or pass;
+.B no-ci
+means no checks in a repository that runs no CI, as
+.BR git-pr-land (1)
+describes.
 .PP
 When GitHub refuses the token the pull request's checks, they are read through
 the Actions API, as in

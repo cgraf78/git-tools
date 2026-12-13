@@ -16,6 +16,12 @@ ignored.
 .PP
 The command preserves useful GitHub CLI status semantics: passing checks return
 0, pending checks return 8, and failing, cancelled, or missing checks return 1.
+It summarizes checks only: a pull request in a repository that runs no CI has
+missing checks here (status 1), while
+.BR git-pr-ready (1)
+and
+.BR git-pr-watch (1)
+judge it landable or done.
 .SH OPTIONS
 .TP
 .B \-\-porcelain

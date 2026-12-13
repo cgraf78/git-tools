@@ -42,7 +42,7 @@ Options:
   -h, --help            Show this help.
 
 Exit status:
-  0  Every pull request is done (checks green, or merged).
+  0  Every pull request is done (checks green, no CI, or merged).
   1  A pull request needs action (failed or cancelled check, merge conflict,
      closed, behind its base while auto-merge waits, or auto-merge turned
      off).
@@ -445,6 +445,9 @@ _reset_tick() {
   _pr_zero=()
   _pr_ref=()
   _pr_actions=()
+  _pr_base=()
+  _pr_record=()
+  _pr_noci=()
   _chk_pr=()
   _chk_class=()
   _chk_running=()
@@ -547,6 +550,7 @@ _store_records() {
         # The record must describe the pull request this alias asked for.
         [[ " ${toks[*]:2} " == *" num=${queried[$pos]} "* ]] || continue
         _pr_seen[_index]=1
+        _pr_record[_index]=$line
         for tok in "${toks[@]:2}"; do
           key=${tok%%=*}
           value=${tok#*=}
@@ -562,6 +566,7 @@ _store_records() {
             checks) _pr_checks[_index]=$value ;;
             zero) _pr_zero[_index]=$value ;;
             ref) _pr_ref[_index]=$value ;;
+            base) _pr_base[_index]=$value ;;
           esac
         done
         ;;
@@ -666,6 +671,46 @@ _read_actions() {
   GT_PR_RESPONSE_DATE=$date
 }
 
+# @brief Probe whether open pull requests GitHub reported with no checks are in
+# a repository without CI, setting _pr_noci[index]=1 for those that are.
+# @param $@ The chunk's pull request numbers, already stored.
+# The probe is a judgment aid, not a read the watch depends on: any failure (a
+# refusal, a rate limit, a timeout, an unexpected response) leaves the pull
+# requests as "no checks yet" for this check, and never changes the
+# snapshot's class or the exit status. Checks read through the Actions API
+# cannot show every check, so that mode never probes. A waiting run out of
+# time skips it.
+_read_ci() {
+  local number i line
+  local -a pairs=() asked=()
+
+  [[ "$_checks_mode" == readable ]] || return 0
+  for number in "$@"; do
+    _index_of "$number" || continue
+    [[ "${_pr_state[_index]:-}:${_pr_checks[_index]:-}" == OPEN:none ]] || continue
+    [[ "${_pr_head[_index]:--}" != - && "${_pr_base[_index]:--}" != - ]] || continue
+    pairs+=("${_pr_head[_index]}" "${_pr_base[_index]}")
+    asked+=("$_index")
+  done
+  ((${#asked[@]} > 0)) || return 0
+  if [[ "$_wait" == 1 ]] && (($(_now) >= _deadline)); then
+    return 0
+  fi
+  _set_call_timeout
+  gt_pr_ci_probe "${pairs[@]}" || return 0
+  [[ "$GT_PR_RESPONSE_CLASS" == ok ]] || return 0
+  for ((i = 0; i < ${#asked[@]}; i++)); do
+    line=""
+    while IFS= read -r line; do
+      [[ "$line" != "ci $(printf 'p%02d' "$i") "* ]] || break
+      line=""
+    done <<<"$GT_PR_RESPONSE_BODY"
+    if gt_pr_no_ci "${_pr_record[asked[i]]:-}" "$line" "${_pr_head[asked[i]]}"; then
+      _pr_noci[asked[i]]=1
+    fi
+  done
+}
+
 # @brief Snapshot every target, halving a chunk whenever GitHub times out.
 # Stops at the first chunk that cannot be read and records why in
 # _snapshot_class; _read_upto marks how many targets were read before it.
@@ -703,6 +748,8 @@ _snapshot_all() {
           done
         fi
         [[ -z "$GT_PR_RESPONSE_DATE" ]] || _server_now=$GT_PR_RESPONSE_DATE
+        # Last: the probe reuses the response globals read above.
+        _read_ci "${slice[@]}"
         _read_upto=$((_read_upto + count))
         attempt=0
         continue
@@ -922,7 +969,7 @@ _restart() {
 # needs time to settle (a grace window, a second confirming check) reports as
 # pending; a waiting run sees those windows pass.
 _judge() {
-  local index="$1" reason goal=green head prior_blocked prior_amoff prior_merge
+  local index="$1" reason goal=green head prior_blocked prior_amoff prior_merge noci=0
 
   head=${_pr_head[index]:--}
   if [[ -z "${_since[index]:-}" ]]; then
@@ -1013,12 +1060,22 @@ _judge() {
       ;;
   esac
   if [[ "${_pr_checks[index]:-none}" == none ]]; then
-    if (($(_elapsed "$index") >= _no_checks_grace)); then
-      _set "$index" stall no-checks
-    else
-      _set "$index" pending no-checks-grace
-    fi
-    return
+    # A repository without CI never gets checks, so waiting for them would
+    # only stall. It counts as done like green checks would, but only on a
+    # mergeable, CLEAN merge state: a required check that never reports keeps
+    # it BLOCKED, and GitHub computes the state lazily (UNKNOWN right after a
+    # push), so anything else waits out the grace like any "no checks yet".
+    case "${_pr_noci[index]:-}:${_pr_mergeable[index]:-}:${_pr_mss[index]:-}" in
+      1:MERGEABLE:CLEAN | 1:MERGEABLE:HAS_HOOKS) noci=1 ;;
+      *)
+        if (($(_elapsed "$index") >= _no_checks_grace)); then
+          _set "$index" stall no-checks
+        else
+          _set "$index" pending no-checks-grace
+        fi
+        return
+        ;;
+    esac
   fi
   # The Actions API cannot see check runs from other apps, but GitHub's merge
   # state counts them: UNSTABLE with every visible check passed means one of
@@ -1095,7 +1152,11 @@ _judge() {
             ;;
         esac
       fi
-      _set "$index" "done" green
+      if [[ "$noci" == 1 ]]; then
+        _set "$index" "done" no-ci
+      else
+        _set "$index" "done" green
+      fi
       ;;
   esac
 }

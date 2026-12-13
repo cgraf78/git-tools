@@ -575,7 +575,9 @@ case "$_target_repo_status" in
   *) gt_die "could not resolve the current GitHub repository" ;;
 esac
 
-_checks=$(gt_pr_checks_status "$_url") || gt_die "could not read pull request checks"
+# The head the merge is pinned to (--match-head-commit) is the head whose
+# checks, or lack of CI, are judged.
+_checks=$(gt_pr_checks_status "$_url" "$_head_oid") || gt_die "could not read pull request checks"
 _checks_state=$(gt_checks_ready_state "$_checks")
 _require_expected_topology
 
@@ -589,9 +591,11 @@ elif [[ "$_merge_state" == BEHIND && "$_from_stack" == 0 ]]; then
   gt_die "PR #$_number merge state is BEHIND: it is behind its base; update it, watch its checks to green, then land it again"
 elif [[ "$_merge_state" != "CLEAN" ]]; then
   gt_die "PR #$_number merge state is $_merge_state"
-elif [[ "$_checks_state" != "pass" ]]; then
+elif ! gt_checks_landable "$_checks_state"; then
   gt_die "PR #$_number checks are $_checks_state"
 fi
+[[ "$_checks_state" != no-ci ]] ||
+  gt_say "PR #$_number has no checks and its repository runs no CI (no workflows at its head, base, or default branch); landing on its CLEAN merge state"
 case "$_cross_repo" in
   true | false) ;;
   *) gt_die "could not parse pull request head repository state" ;;

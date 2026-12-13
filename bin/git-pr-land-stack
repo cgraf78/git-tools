@@ -152,7 +152,7 @@ _wait_for_ready_pr() {
   local expected_topology="$3"
   local elapsed=0
   local checks checks_state view
-  local state draft merge_state
+  local state draft merge_state head_oid
 
   [[ "$_dry_run" == 0 ]] || return 0
 
@@ -161,9 +161,9 @@ _wait_for_ready_pr() {
       gt_die "could not read PR #$number after restack"
     gt_pr_record_matches_topology "$view" "$expected_topology" ||
       gt_die "PR #$number topology changed after restack"
-    IFS=$'\t' read -r _ state draft merge_state _ _ _ _ _ <<<"$view"
+    IFS=$'\t' read -r _ state draft merge_state _ head_oid _ _ _ <<<"$view"
 
-    checks=$(gt_pr_checks_status "$target") ||
+    checks=$(gt_pr_checks_status "$target" "$head_oid") ||
       gt_die "could not read checks for PR #$number"
     checks_state=$(gt_checks_ready_state "$checks")
 
@@ -173,13 +173,13 @@ _wait_for_ready_pr() {
       gt_die "PR #$number is a draft after restack"
     elif [[ "$checks_state" == "fail" ]]; then
       gt_die "PR #$number checks failed after restack"
-    elif [[ "$merge_state" == "CLEAN" && "$checks_state" == "pass" ]]; then
+    elif [[ "$merge_state" == "CLEAN" ]] && gt_checks_landable "$checks_state"; then
       gt_say "PR #$number is ready after restack"
       return 0
     fi
 
     case "$checks_state" in
-      none | pending | pass)
+      none | no-ci | pending | pass)
         ;;
       *)
         gt_die "unexpected checks state for PR #$number: $checks_state"

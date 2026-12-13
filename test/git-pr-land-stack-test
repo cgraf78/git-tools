@@ -374,6 +374,11 @@ if [[ "$1 $2" == "pr checks" ]]; then
     none)
       printf 'none\n'
       ;;
+    # A repository without CI, as gt_pr_checks_status reports it once its
+    # probe has decided (that probe is tested with the pr-land suite).
+    no-ci)
+      printf 'no-ci\n'
+      ;;
   esac
   exit 0
 fi
@@ -1107,6 +1112,20 @@ _assert_contains "waits through transient dirty merge state" \
 _assert_contains "lands after transient dirty merge state" \
   "land https://github.test/example/repo/pull/3 --method squash" \
   "$(cat "$log_dirty")"
+
+log_noci=$(_tmpdir)/stack.log
+view_count=$(_tmpdir)/view-count
+noci_output=$(_tmpdir)/stack.out
+PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" \
+  GH_MERGE_CASE=dirty-then-clean GH_VIEW_COUNT="$view_count" GH_CHECK_CASE=no-ci \
+  STACK_LOG="$log_noci" _pr_land_stack "$repo" 1 \
+  --check-timeout 3 --check-interval 1 >"$noci_output" 2>&1
+_assert_contains "a no-CI child waits through a transient merge state" \
+  "waiting for PR #2 after restack: merge DIRTY, checks no-ci" "$(<"$noci_output")"
+_assert_contains "a no-CI child is ready once CLEAN" \
+  "PR #2 is ready after restack" "$(<"$noci_output")"
+_assert_contains "a no-CI stack lands" \
+  "land https://github.test/example/repo/pull/3 --method squash" "$(cat "$log_noci")"
 
 result=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" GH_MERGE_CASE=dirty STACK_LOG="$log" _pr_land_stack "$repo" 1 --check-timeout 1 --check-interval 1 2>&1 || true)
 _assert_contains "times out persistent dirty merge state" "timed out waiting for PR #2 after restack: merge DIRTY, checks pass" "$result"

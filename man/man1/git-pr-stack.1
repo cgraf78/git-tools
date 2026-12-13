@@ -42,6 +42,12 @@ concurrent retargeting aborts discovery.
 .B \-\-porcelain
 Print one stable tab-separated schema-v1 record per pull request. Its nine
 columns remain kind, index, number, base, head, ready, reason, checks, and URL.
+The checks column is none, no-ci, fail, pending, or pass; a pull request is
+ready with pass or with
+.B no-ci
+(no checks in a repository that runs no CI, as
+.BR git-pr-land (1)
+describes).
 .TP
 .B \-\-porcelain=v2
 Print a stable schema-v2 record. V2 appends head OID, structured head repository,

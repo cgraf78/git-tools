@@ -99,6 +99,9 @@ if [[ "$1 $2" == "pr checks" ]]; then
     pending) printf 'pending\n'; exit 8 ;;
     fail) printf 'fail\n' ;;
     none) printf "no checks reported on the 'feature/a' branch\n"; exit 1 ;;
+    # A repository without CI, as gt_pr_checks_status reports it once its
+    # probe has decided (that probe is tested with the pr-land suite).
+    no-ci) printf 'no-ci\n' ;;
     malformed) printf 'wat\n' ;;
     unknown-bucket) printf 'jq: error: unknown check bucket\n' >&2; exit 1 ;;
   esac
@@ -139,6 +142,10 @@ _assert_contains "failing checks are not ready" "reason=checks fail" "$result"
 
 result=$(GH_CHECK_CASE=none PATH="$bin_dir:$PATH" git -C "$repo" pr-ready --porcelain 2>&1 || true)
 _assert_contains "missing checks are not ready" "reason=checks none" "$result"
+
+result=$(GH_CHECK_CASE=no-ci PATH="$bin_dir:$PATH" git -C "$repo" pr-ready --porcelain 2>&1 || true)
+_assert_contains "a repository without CI is ready" "ready=true" "$result"
+_assert_contains "a repository without CI reports no-ci" "checks=no-ci" "$result"
 
 result=$(GH_CHECK_CASE=malformed PATH="$bin_dir:$PATH" git -C "$repo" pr-ready --porcelain 2>&1 || true)
 _assert_contains "malformed check state fails closed" \

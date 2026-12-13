@@ -8,7 +8,8 @@ git-pr-watch \- report whether GitHub pull requests are green, merged, or need a
 .SH DESCRIPTION
 .B git pr-watch
 reads one or more GitHub pull requests and reports, for each, whether it is
-done (checks green, or merged), needs action, or is still pending. Without a
+done (checks green, no CI, or merged), needs action, or is still pending.
+Without a
 target, it uses the pull request for the current branch. A branch target
 resolves to this repository's open pull request for that head branch, or else
 to its newest merged or closed one, so a branch keeps resolving after
@@ -20,6 +21,30 @@ values are ignored.
 .PP
 All targets are read in batched GraphQL queries, at most eight pull requests
 per query. When GitHub times out a query, it is split in half and retried.
+.PP
+An open pull request with no checks at all (no check runs, statuses, or
+waiting workflow runs) may be in a repository that runs no CI, where checks
+never come. A second query then looks for
+.I .github/workflows
+at the pull request's head commit, its base branch tip, and the default
+branch tip. When none of the three has it (and none has a
+.I .github
+that is not a directory), the pull request is done with reason
+.B no-ci
+once it is mergeable and its merge state is
+.B CLEAN
+(or
+.BR HAS_HOOKS );
+a required check that never reports keeps the merge state
+.BR BLOCKED .
+A failed or unexpected answer to that query changes nothing: the pull request
+waits for checks as usual. CI that runs without workflow files and is not
+required is not seen. The
+.I done/
+record for
+.B no-ci
+says
+.BR green .
 .PP
 When the token may read the pull requests but not their checks (for example,
 a fine-grained personal access token on a private repository, which GitHub
@@ -131,7 +156,8 @@ Show help.
 A one-shot run judges a single moment, so anything that needs time to settle
 reports as pending. With
 .BR \-\-wait ,
-those windows pass: a pull request with no checks five minutes after the watch
+those windows pass: a pull request with no checks, in a repository that runs
+CI (or whose merge state is not yet CLEAN), five minutes after the watch
 started (or after its head last changed) stalls as
 .BR no-checks ;
 checks for another head for five minutes stall as
@@ -203,7 +229,7 @@ printing, but they remain untrusted text.
 Pull request reasons:
 .TP
 .B done
-green, merged, review-required, changes-requested
+green, no-ci, merged, review-required, changes-requested
 .TP
 .B action
 failed, cancelled, conflict, behind, closed, auto-merge-off
@@ -225,7 +251,7 @@ transient, rate-limited (status 3); signal.
 .SH EXIT STATUS
 .TP
 .B 0
-Every pull request is done.
+Every pull request is done: checks green, no CI, or merged.
 .TP
 .B 1
 A pull request needs action.

@@ -77,7 +77,7 @@ _view=$(gt_pr_view_tsv "$_target") || gt_die "could not read pull request"
 IFS=$'\t' read -r _number _state _draft _merge_state _head _head_oid _base \
   _head_repo _cross_repo _url _title <<<"$_view"
 
-_checks=$(gt_pr_checks_status "$_url") || gt_die "could not read pull request checks"
+_checks=$(gt_pr_checks_status "$_url" "$_head_oid") || gt_die "could not read pull request checks"
 _checks_state=$(gt_checks_ready_state "$_checks")
 
 _ready=true
@@ -92,7 +92,7 @@ elif gt_bool "$_draft"; then
 elif [[ "$_merge_state" != "CLEAN" ]]; then
   _ready=false
   _reason="merge state ${_merge_state}"
-elif [[ "$_checks_state" != "pass" ]]; then
+elif ! gt_checks_landable "$_checks_state"; then
   _ready=false
   _reason="checks ${_checks_state}"
 fi

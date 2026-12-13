@@ -516,7 +516,7 @@ _gt_squash_patch_merged() (
     if ((path_filter)); then
       pathspec_count=$((pathspec_count + 1))
       pathspec_bytes=$((pathspec_bytes + ${#path} + 15))
-      if ((pathspec_bytes > pathspec_limit || \
+      if ((pathspec_bytes > pathspec_limit ||
         pathspec_count > pathspec_count_limit)); then
         path_filter=0
         base_pathspec_args=(--)

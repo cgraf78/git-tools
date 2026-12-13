@@ -41,7 +41,12 @@ a required check that never reports keeps the merge state
 .BR BLOCKED .
 A failed or unexpected answer to that query changes nothing: the pull request
 waits for checks as usual. CI that runs without workflow files, is not
-required, and reports on neither tip is not seen. A pull request that stays
+required, and reports on neither tip is not seen. Anything that puts checks
+on a branch tip counts as CI, so a repository that builds GitHub Pages from a
+branch, gets Dependabot version updates, or has a checks app installed never
+reads as no CI, and keeps today's
+.B no-checks
+stall. A pull request that stays
 blocked stalls as
 .B no-checks
 with a hint that names its merge state. The

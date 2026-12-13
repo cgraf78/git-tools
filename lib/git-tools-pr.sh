@@ -993,7 +993,10 @@ _gt_pr_checks_no_ci() (
   [[ "$record" == "pr p00 "* && " $record " == *" num=$number "* ]] || exit 1
   # Spend no probe on a pull request that cannot be no-ci (merged, closed,
   # with checks, or judged for another head); gt_pr_no_ci decides it anyway.
-  [[ " $record " == *" state=OPEN "*" head=$head "*" headmatch=yes "*" checks=none zero=- "* ]] || exit 1
+  # Each token on its own: the record's field order is the classifier's.
+  for token in state=OPEN "head=$head" headmatch=yes checks=none zero=-; do
+    [[ " $record " == *" $token "* ]] || exit 1
+  done
   base=""
   read -r -a tokens <<<"$record"
   for token in "${tokens[@]}"; do

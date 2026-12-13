@@ -3033,7 +3033,43 @@ for _unresolved in 'unresolved head|{"h00":null}' 'deleted base branch|{"b00":nu
   _serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
   _serve_ci all "$(_ci_body none none none "$HEAD" none "${_unresolved#*|}")"
   _watch 12
-  _assert_contains "an ${_unresolved%%|*} is not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+  _assert_contains "${_unresolved%%|*}: not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+done
+
+# Tip objects missing the activity fields cannot show the tips are quiet.
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none | jq -c 'del(.data.repository.d.checkSuites)')"
+_watch 12
+_assert_contains "a tip without its check suites is not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeable":"UNKNOWN"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_contains "no CI that never becomes mergeable stalls" "pr=12 state=stall reason=no-checks" "$out"
+_assert_contains "the stall names the mergeability" \
+  "action: pr=12 no checks, and the repository runs no CI, but GitHub reports it UNKNOWN" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeStateStatus":"BEHIND"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_contains "a BEHIND no-CI stall names the state alone" \
+  "action: pr=12 no checks, and the repository runs no CI, but the merge state is BEHIND" "$out"
+_assert_not_contains "a BEHIND no-CI stall does not blame a review" "a review or a required check" "$out"
+
+# The classifier's real record carries every token the no-CI rule reads, in
+# whatever order, so the fake gh fragment's hand-written record stays true.
+_record=$(_response "$(_pr 12 "[]" "[]")" | jq -r "$(
+  # shellcheck source=lib/git-tools-pr.sh
+  . "$ROOT/lib/git-tools-pr.sh" 2>/dev/null
+  # shellcheck source=lib/git-tools-pr-snapshot.sh
+  . "$ROOT/lib/git-tools-pr-snapshot.sh"
+  printf '%s' "$GT_PR_CHECKS_JQ"
+)")
+for _token in state=OPEN "head=$HEAD" headmatch=yes checks=none zero=- base=main; do
+  _assert_contains "a no-checks record carries $_token" " $_token" " $_record "
 done
 
 _scenario

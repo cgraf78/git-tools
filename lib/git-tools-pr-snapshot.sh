@@ -725,11 +725,13 @@ gt_pr_ci_vars() {
 GT_PR_CI_JQ='
 def oid: if type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$") then . else "-" end;
 def commit: type == "object" and .__typename == "Commit" and (.oid | oid) != "-";
-def active: .statusCheckRollup != null or (.checkSuites.totalCount // 0) > 0;
+def counted: has("statusCheckRollup") and (.checkSuites.totalCount | type == "number");
+def active: .statusCheckRollup != null or .checkSuites.totalCount > 0;
 def ci($r; $c; $w; $g; $tip):
   if ($r | has($c) and has($w) and has($g) | not) then "unknown"
   elif ($r[$c] | commit | not) then "unknown"
   elif $r[$w] != null then "present"
+  elif $tip and ($r[$c] | counted | not) then "unknown"
   elif $tip and ($r[$c] | active) then "present"
   elif $r[$g] == null or ($r[$g] | type == "object" and .__typename == "Tree") then "absent"
   else "unknown" end;

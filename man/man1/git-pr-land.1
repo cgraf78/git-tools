@@ -53,7 +53,10 @@ describes. A note says so, and the merge still needs the
 merge state and is pinned to that head. With checks unreadable (the Actions
 API path above), no checks is never taken for no CI. CI that runs without
 workflow files, is not required, and reports on neither tip is not seen, so
-such a pull request lands without waiting for it.
+such a pull request lands without waiting for it. Anything that puts checks on
+a branch tip (GitHub Pages built from a branch, Dependabot version updates, an
+installed checks app) counts as CI, so such a repository's pull requests with
+no checks are refused as before.
 .PP
 GitHub computes a pull request's merge state lazily and reports
 .B UNKNOWN

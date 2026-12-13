@@ -395,7 +395,10 @@ A PR with no checks lands only when its repository runs no CI for the head
 being landed (no `.github/workflows` at that head, the base branch, or the
 default branch, and no checks on either branch tip), with a note saying so.
 CI that runs without workflow files, is not required, and reports on neither
-branch tip is not seen.
+branch tip is not seen. Anything that puts checks on a branch tip (GitHub
+Pages built from a branch, Dependabot version updates, an installed checks
+app) counts as CI, so such a repository's PRs with no checks are refused as
+before.
 Right after a sibling PR lands, GitHub reports the merge state as `UNKNOWN` for
 a while, so the command reads it again for up to 30 seconds. A PR that is behind
 its base is refused with `next:` lines naming the `gh pr update-branch` command

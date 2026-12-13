@@ -1221,10 +1221,15 @@ _stall_hint() {
     review-required) printf 'auto-merge is waiting for a required review' ;;
     changes-requested) printf 'auto-merge is waiting because a reviewer requested changes' ;;
     no-checks)
-      # The probe found no CI, so only the merge state (or mergeability) kept
-      # this from done: a review or a required check that never reports.
-      if [[ "${_pr_noci[$2]:-}" == 1 ]]; then
-        printf 'no checks, and the repository runs no CI, but the merge state is %s; a review or a required check may be holding it' \
+      # The probe found no CI, so only the merge state or mergeability kept
+      # this from done; name which, and its usual cause when that is clear.
+      if [[ "${_pr_noci[$2]:-}" == 1 && "${_pr_mergeable[$2]:-}" != MERGEABLE ]]; then
+        printf 'no checks, and the repository runs no CI, but GitHub reports it %s' \
+          "${_pr_mergeable[$2]:-not mergeable}"
+      elif [[ "${_pr_noci[$2]:-}" == 1 && "${_pr_mss[$2]:-}" == BLOCKED ]]; then
+        printf 'no checks, and the repository runs no CI, but the merge state is BLOCKED; a review or a required check may be holding it'
+      elif [[ "${_pr_noci[$2]:-}" == 1 ]]; then
+        printf 'no checks, and the repository runs no CI, but the merge state is %s' \
           "${_pr_mss[$2]:--}"
       else
         printf 'no checks reported; confirm a workflow runs for this branch'

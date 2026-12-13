@@ -399,13 +399,13 @@ gt_pr_classify_response() {
   elif [[ "$status" == 502 || "$status" == 504 ||
     "$body" == *'"type":"RESOURCE_LIMITS_EXCEEDED"'* ||
     "$body" == *"result of a timeout"* ]]; then
-    GT_PR_RESPONSE_CLASS=timeout
+    GT_PR_RESPONSE_CLASS="timeout"
   elif [[ "$status" == 200 && -z "$body" ]]; then
     # gh prints nothing on stdout both when GitHub cut a query off (an empty
     # body gh cannot parse) and when the jq program failed on the response.
     # Only the first is worth retrying.
     case "$errors" in
-      "" | *"unexpected end of JSON input"*) GT_PR_RESPONSE_CLASS=timeout ;;
+      "" | *"unexpected end of JSON input"*) GT_PR_RESPONSE_CLASS="timeout" ;;
       *)
         GT_PR_RESPONSE_CLASS=error
         GT_PR_RESPONSE_MESSAGE=$(_gt_pr_first_line "$errors")
@@ -600,7 +600,7 @@ gt_pr_snapshot_call() {
   errors=$(cat "$dir/err" 2>/dev/null) || errors=""
   gt_pr_classify_response "$dir/out" "$rc" "$errors"
   if [[ -e "$dir/timed-out" ]]; then
-    GT_PR_RESPONSE_CLASS=timeout
+    GT_PR_RESPONSE_CLASS="timeout"
     GT_PR_RESPONSE_MESSAGE="gh did not answer within $limit seconds"
   fi
   gt_pr_clear_gh_capture

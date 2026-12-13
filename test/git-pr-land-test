@@ -1479,7 +1479,7 @@ _init_repo "$repo_older" "$remote_older"
 git -C "$repo_older" switch --quiet main
 git -C "$repo_older" branch --quiet -f feature main
 result=$(GH_PR_HEAD_OID=$(git -C "$repo_older" rev-parse refs/remotes/origin/feature) \
-GH_LOG="$log_older" PATH="$bin_dir:$PATH" _pr_land "$repo_older" 4 2>&1)
+  GH_LOG="$log_older" PATH="$bin_dir:$PATH" _pr_land "$repo_older" 4 2>&1)
 _assert_contains "an older local head tracking the PR head is deleted" \
   "deleting feature (merged in PR #4)" "$result"
 
@@ -1492,7 +1492,7 @@ git -C "$repo_untracked" branch --quiet -f feature main
 git -C "$repo_untracked" branch --quiet --unset-upstream feature
 untracked_oid=$(git -C "$repo_untracked" rev-parse refs/heads/feature)
 result=$(GH_PR_HEAD_OID=$(git -C "$repo_untracked" rev-parse refs/remotes/origin/feature) \
-GH_LOG="$log_untracked" PATH="$bin_dir:$PATH" _pr_land "$repo_untracked" 4 2>&1)
+  GH_LOG="$log_untracked" PATH="$bin_dir:$PATH" _pr_land "$repo_untracked" 4 2>&1)
 _assert_contains "an older same-named head that does not track the PR is kept" \
   "preserving local PR head feature at $untracked_oid; it is older than the landed head" \
   "$result"

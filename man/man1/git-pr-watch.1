@@ -29,7 +29,9 @@ never come. A second query then looks for
 at the pull request's head commit, its base branch tip, and the default
 branch tip. When none of the three has it (and none has a
 .I .github
-that is not a directory), the pull request is done with reason
+that is not a directory), and neither tip has checks or statuses of its own
+(CI without workflow files usually reports on branch pushes too), the pull
+request is done with reason
 .B no-ci
 once it is mergeable and its merge state is
 .B CLEAN
@@ -38,8 +40,11 @@ once it is mergeable and its merge state is
 a required check that never reports keeps the merge state
 .BR BLOCKED .
 A failed or unexpected answer to that query changes nothing: the pull request
-waits for checks as usual. CI that runs without workflow files and is not
-required is not seen. The
+waits for checks as usual. CI that runs without workflow files, is not
+required, and reports on neither tip is not seen. A pull request that stays
+blocked stalls as
+.B no-checks
+with a hint that names its merge state. The
 .I done/
 record for
 .B no-ci
@@ -358,7 +363,9 @@ Written by any run that finds the pull request finished, holding
 the head commit judged (or
 .B \-
 if GitHub gave none),
-.BR green ,
+.B green
+(also for
+.BR no-ci ),
 .BR merged ,
 or
 .BR closed ,

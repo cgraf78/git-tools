@@ -128,9 +128,9 @@ when checks fail, are cancelled, or are missing.
 Reports whether one or more GitHub pull requests are done (checks green, no CI,
 or merged), need action, or are still pending, with one exit status for the set.
 A pull request with no checks in a repository that runs no CI (no
-`.github/workflows` at its head, base branch, or default branch) is done with
-reason `no-ci` once its merge state is `CLEAN`, instead of stalling on
-`no-checks`.
+`.github/workflows` at its head, base branch, or default branch, and no checks
+on either branch tip) is done with reason `no-ci` once its merge state is
+`CLEAN`, instead of stalling on `no-checks`.
 
 ```sh
 git pr-watch
@@ -393,7 +393,9 @@ The default merge method is `squash`. The command refuses draft PRs, merge
 conflicts, non-passing checks, and local base branches that cannot fast-forward.
 A PR with no checks lands only when its repository runs no CI for the head
 being landed (no `.github/workflows` at that head, the base branch, or the
-default branch), with a note saying so.
+default branch, and no checks on either branch tip), with a note saying so.
+CI that runs without workflow files, is not required, and reports on neither
+branch tip is not seen.
 Right after a sibling PR lands, GitHub reports the merge state as `UNKNOWN` for
 a while, so the command reads it again for up to 30 seconds. A PR that is behind
 its base is refused with `next:` lines naming the `gh pr update-branch` command

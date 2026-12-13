@@ -27,7 +27,8 @@ _usage() {
 Usage: git pr-ready [options] [<number|url|branch>]
 
 Check whether a GitHub pull request is open, non-draft, conflict-free, and has
-passing checks. Without a target, uses the PR for the current branch.
+passing checks, or no checks in a repository that runs no CI (checks no-ci).
+Without a target, uses the PR for the current branch.
 
 Options:
       --porcelain   Print stable key=value output.

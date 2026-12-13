@@ -644,6 +644,13 @@ gt_pr_snapshot() {
 # unexpected shape, an unresolved commit) as unknown, which keeps their
 # behavior for "no checks yet": the probe can only ever fail closed.
 
+# CI that runs without workflow files (an external CI service, a checks app,
+# CodeQL default setup) usually also reports on branch pushes, so any check or
+# status on the base or default branch tip counts as CI too. A pull request
+# probed right after a push, before such CI has reported on it, still fails
+# closed this way.
+_GT_PR_CI_TIP_ACTIVITY='... on Commit { statusCheckRollup { state } checkSuites(first: 1) { totalCount } }'
+
 # @brief Print the CI probe GraphQL query for a chunk of pull requests.
 # @param $1 Number of pull requests in the chunk.
 # Every commit and path expression is a string variable built by
@@ -660,7 +667,7 @@ gt_pr_ci_query() {
     printf ', $b%s: String!, $bw%s: String!, $bg%s: String!' "$n" "$n" "$n"
   done
   printf ') {\n  repository(owner: $owner, name: $name) {\n'
-  printf '    d: object(expression: "HEAD") { __typename oid }\n'
+  printf '    d: object(expression: "HEAD") { __typename oid %s }\n' "$_GT_PR_CI_TIP_ACTIVITY"
   printf '    dw: object(expression: "HEAD:.github/workflows") { __typename }\n'
   printf '    dg: object(expression: "HEAD:.github") { __typename }\n'
   for ((i = 0; i < count; i++)); do
@@ -668,7 +675,8 @@ gt_pr_ci_query() {
     printf '    h%s: object(expression: $h%s) { __typename oid }\n' "$n" "$n"
     printf '    hw%s: object(expression: $hw%s) { __typename }\n' "$n" "$n"
     printf '    hg%s: object(expression: $hg%s) { __typename }\n' "$n" "$n"
-    printf '    b%s: object(expression: $b%s) { __typename oid }\n' "$n" "$n"
+    printf '    b%s: object(expression: $b%s) { __typename oid %s }\n' "$n" "$n" \
+      "$_GT_PR_CI_TIP_ACTIVITY"
     printf '    bw%s: object(expression: $bw%s) { __typename }\n' "$n" "$n"
     printf '    bg%s: object(expression: $bg%s) { __typename }\n' "$n" "$n"
   done
@@ -707,24 +715,29 @@ gt_pr_ci_vars() {
 #   ci <alias> head=<oid> ci=<absent|present|unknown>
 #
 # `absent` needs the head, base tip, and default tip each resolved to a commit
-# with no `.github/workflows` and a `.github` that is absent or a directory.
-# `present` means a workflow path exists on a resolved commit; `unknown`
-# covers anything else (an unresolved commit, a non-directory `.github`). The
-# caller compares <oid> with the head it asked about.
+# with no `.github/workflows` and a `.github` that is absent or a directory,
+# and the two tips with no checks or statuses of their own. `present` means a
+# workflow path or tip checks exist on a resolved commit; `unknown` covers
+# anything else (an unresolved commit, a non-directory `.github`, a field
+# missing from the response). The caller compares <oid> with the head it asked
+# about.
 # shellcheck disable=SC2016,SC2034 # jq variables; consumed by callers.
 GT_PR_CI_JQ='
 def oid: if type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$") then . else "-" end;
 def commit: type == "object" and .__typename == "Commit" and (.oid | oid) != "-";
-def ci($c; $w; $g):
-  if ($c | commit | not) then "unknown"
-  elif $w != null then "present"
-  elif $g == null or ($g | type == "object" and .__typename == "Tree") then "absent"
+def active: .statusCheckRollup != null or (.checkSuites.totalCount // 0) > 0;
+def ci($r; $c; $w; $g; $tip):
+  if ($r | has($c) and has($w) and has($g) | not) then "unknown"
+  elif ($r[$c] | commit | not) then "unknown"
+  elif $r[$w] != null then "present"
+  elif $tip and ($r[$c] | active) then "present"
+  elif $r[$g] == null or ($r[$g] | type == "object" and .__typename == "Tree") then "absent"
   else "unknown" end;
 .data.repository as $r
-| ci($r.d; $r.dw; $r.dg) as $default
+| ci($r; "d"; "dw"; "dg"; true) as $default
 | $r | keys[] | select(test("^h[0-9]{2}$")) | .[1:] as $n
-| [ci($r["h" + $n]; $r["hw" + $n]; $r["hg" + $n]),
-   ci($r["b" + $n]; $r["bw" + $n]; $r["bg" + $n]), $default] as $all
+| [ci($r; "h" + $n; "hw" + $n; "hg" + $n; false),
+   ci($r; "b" + $n; "bw" + $n; "bg" + $n; true), $default] as $all
 | "ci p\($n) head=\(($r["h" + $n] // {}).oid // null | oid) ci=\(
     if all($all[]; . == "absent") then "absent"
     elif any($all[]; . == "present") then "present"

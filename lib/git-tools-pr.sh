@@ -834,33 +834,24 @@ gt_pr_checks_status() {
   status=$?
   set -e
 
-  case "$status" in
-    0 | 8)
+  # gh answers "no checks" either as an empty list or, on some versions, as an
+  # error naming them; both are GitHub's own answer, so both may become no-ci.
+  case "$status:$output" in
+    [08]:* | *:*"no checks reported"*)
+      [[ "$status" == [08] ]] || output=none
       if [[ "$output" == none && -n "$head" ]] && _gt_pr_checks_no_ci "$target" "$head"; then
         output=no-ci
       fi
       printf '%s\n' "$output"
       return 0
       ;;
-    *)
-      case "$output" in
-        *"no checks reported"*)
-          if [[ -n "$head" ]] && _gt_pr_checks_no_ci "$target" "$head"; then
-            printf 'no-ci\n'
-          else
-            printf 'none\n'
-          fi
-          return 0
-          ;;
-      esac
-      fallback=0
-      _gt_pr_checks_actions_status "$target" || fallback=$?
-      [[ "$fallback" != 0 ]] || return 0
-      printf '%s\n' "$output" >&2
-      [[ "$fallback" != 1 ]] || return 1
-      return "$status"
-      ;;
   esac
+  fallback=0
+  _gt_pr_checks_actions_status "$target" || fallback=$?
+  [[ "$fallback" != 0 ]] || return 0
+  printf '%s\n' "$output" >&2
+  [[ "$fallback" != 1 ]] || return 1
+  return "$status"
 }
 
 # @brief Judge one pull request's checks through the Actions API when GitHub
@@ -970,6 +961,8 @@ _gt_pr_checks_actions_status() (
 _gt_pr_checks_no_ci() (
   target="$1"
   head="$2"
+  # The snapshot library sets GT_PR_SNAPSHOT_TMP in this same subshell.
+  # shellcheck disable=SC2031
   trap '[[ -z "${GT_PR_SNAPSHOT_TMP:-}" ]] || rm -rf -- "$GT_PR_SNAPSHOT_TMP"' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
@@ -998,6 +991,9 @@ _gt_pr_checks_no_ci() (
   [[ "$GT_PR_RESPONSE_CLASS" == ok ]] || exit 1
   record=${GT_PR_RESPONSE_BODY%%$'\n'*}
   [[ "$record" == "pr p00 "* && " $record " == *" num=$number "* ]] || exit 1
+  # Spend no probe on a pull request that cannot be no-ci (merged, closed,
+  # with checks, or judged for another head); gt_pr_no_ci decides it anyway.
+  [[ " $record " == *" state=OPEN "*" head=$head "*" headmatch=yes "*" checks=none zero=- "* ]] || exit 1
   base=""
   read -r -a tokens <<<"$record"
   for token in "${tokens[@]}"; do

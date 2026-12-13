@@ -681,7 +681,7 @@ _read_actions() {
 # cannot show every check, so that mode never probes. A waiting run out of
 # time skips it.
 _read_ci() {
-  local number i line
+  local number i line alias
   local -a pairs=() asked=()
 
   [[ "$_checks_mode" == readable ]] || return 0
@@ -699,10 +699,13 @@ _read_ci() {
   _set_call_timeout
   gt_pr_ci_probe "${pairs[@]}" || return 0
   [[ "$GT_PR_RESPONSE_CLASS" == ok ]] || return 0
+  # The probe's aliases number only the pull requests it was asked about, so
+  # they need not match the snapshot's.
   for ((i = 0; i < ${#asked[@]}; i++)); do
+    printf -v alias 'p%02d' "$i"
     line=""
     while IFS= read -r line; do
-      [[ "$line" != "ci $(printf 'p%02d' "$i") "* ]] || break
+      [[ "$line" != "ci $alias "* ]] || break
       line=""
     done <<<"$GT_PR_RESPONSE_BODY"
     if gt_pr_no_ci "${_pr_record[asked[i]]:-}" "$line" "${_pr_head[asked[i]]}"; then
@@ -1217,7 +1220,16 @@ _stall_hint() {
     too-many-checks) printf 'more checks than one query can judge; inspect the pull request directly' ;;
     review-required) printf 'auto-merge is waiting for a required review' ;;
     changes-requested) printf 'auto-merge is waiting because a reviewer requested changes' ;;
-    no-checks) printf 'no checks reported; confirm a workflow runs for this branch' ;;
+    no-checks)
+      # The probe found no CI, so only the merge state (or mergeability) kept
+      # this from done: a review or a required check that never reports.
+      if [[ "${_pr_noci[$2]:-}" == 1 ]]; then
+        printf 'no checks, and the repository runs no CI, but the merge state is %s; a review or a required check may be holding it' \
+          "${_pr_mss[$2]:--}"
+      else
+        printf 'no checks reported; confirm a workflow runs for this branch'
+      fi
+      ;;
     head-mismatch) printf "GitHub's checks are for a different commit than the pull request head" ;;
     blocked) printf 'merge is blocked with every check finished; a required check may never have reported' ;;
     merge-pending) printf 'auto-merge is enabled and the pull request is mergeable but has not merged' ;;

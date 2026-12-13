@@ -271,6 +271,11 @@ done <<<"$_command_listing"
 
 echo "=== extras ==="
 
+fish_bin=$(type -P fish || :)
+if [[ -z "$fish_bin" && "${GIT_TOOLS_TEST_REQUIRE_FISH:-0}" == 1 ]]; then
+  _fail "Fish is required for completion syntax tests"
+fi
+
 for command in "${_commands[@]}"; do
   if description=$(_description_for "$command"); then
     _pass "description expectation exists for $command"
@@ -304,8 +309,8 @@ for command in "${_commands[@]}"; do
 
   _assert_file "fish completion exists for $command" "$ROOT/completions/$command.fish"
   _assert_contains "fish completion registers $command" "complete -c $command" "$ROOT/completions/$command.fish"
-  if command -v fish >/dev/null 2>&1; then
-    if fish --no-execute "$ROOT/completions/$command.fish"; then
+  if [[ -n "$fish_bin" ]]; then
+    if "$fish_bin" --no-config --no-execute "$ROOT/completions/$command.fish"; then
       _pass "fish completion parses for $command"
     else
       _fail "fish completion parses for $command"

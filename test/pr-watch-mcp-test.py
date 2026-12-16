@@ -7,6 +7,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,13 +53,13 @@ sys.exit(number if number in (1, 2, 3, 8) else 0)
 class Client:
     """Read newline JSON without hiding buffered lines from the deadline."""
 
-    def __init__(self, argv: list[Path | str], cwd: Path) -> None:
+    def __init__(self, argv: list[Path | str], cwd: Path, env: dict | None = None) -> None:
         self.process = subprocess.Popen(
             argv,
             cwd=cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            env={**os.environ, "GIT_CEILING_DIRECTORIES": str(cwd.parent.resolve())},
+            env={**os.environ, "GIT_CEILING_DIRECTORIES": str(cwd.parent.resolve()), **(env or {})},
         )
         self.buffer = bytearray()
 
@@ -261,6 +262,99 @@ class WatchTransportTest(unittest.TestCase):
         data = client.read()["result"]["structuredContent"]
         self.assertEqual(data["exit_code"], 2)
         self.assertIn("result: 2 reason=environment", data["output"])
+
+    def test_server_sigkill_interrupts_real_watcher_and_active_query(self) -> None:
+        """A killed server cannot reap its child, but must not leave it polling."""
+        bins = self.worktree.parent / "fixture-bin"
+        bins.mkdir()
+        fixture = bins / "gh"
+        fixture.write_text(
+            f"#!{sys.executable}\n"
+            + """
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+if sys.argv[1:3] == ["repo", "view"]:
+    print("example/repo\thttps://github.test/example/repo")
+elif sys.argv[1:3] == ["auth", "status"]:
+    pass
+elif sys.argv[1:3] == ["api", "graphql"]:
+    child = subprocess.Popen(["sleep", "60"])
+    def stop(*_):
+        child.terminate()
+        child.wait()
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, stop)
+    marker = Path("active-query")
+    pending = marker.with_suffix(".tmp")
+    pending.write_text(f"{os.getpid()} {child.pid}")
+    pending.replace(marker)
+    child.wait()
+else:
+    sys.exit(2)
+"""
+        )
+        fixture.chmod(0o700)
+        home = self.worktree.parent / "fixture-home"
+        home.mkdir()
+        env = {
+            "HOME": str(home),
+            "PATH": f"{bins}{os.pathsep}{os.environ['PATH']}",
+            "XDG_STATE_HOME": str(home / "state"),
+            "XDG_CACHE_HOME": str(home / "cache"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_PR_WATCH_STATE": "1",
+        }
+        git = ["git", "-C", str(self.worktree)]
+        subprocess.run([*git, "init", "-q"], env={**os.environ, **env}, check=True)
+        subprocess.run(
+            [*git, "remote", "add", "origin", "https://github.test/example/repo"],
+            env={**os.environ, **env},
+            check=True,
+        )
+        client = Client([ROOT / "bin/git-pr-watch", "--mcp"], self.worktree, env)
+        self.addCleanup(client.close)
+        client.send("initialize", 0, protocolVersion="2025-11-25")
+        self.assertEqual(client.read()["id"], 0)
+        client.send(
+            "tools/call",
+            1,
+            name="watch_pull_requests",
+            arguments={"worktree": str(self.worktree), "pull_requests": [12]},
+        )
+        marker = self.worktree / "active-query"
+        end = time.monotonic() + 7
+        while not marker.exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        if not marker.exists():
+            self.fail(f"GitHub fixture did not start its query: {client.read()}")
+        gh, grandchild = map(int, marker.read_text().split())
+        state = home / "state/git-tools/pr-watch"
+        [registration] = (state / "watchers").glob("example_repo_12.*")
+        watcher = int(registration.suffix[1:])
+        receipt = state / "exited/example_repo_12"
+        client.process.kill()
+        client.process.wait(timeout=5)
+        try:
+            end = time.monotonic() + 5
+            while (registration.exists() or not receipt.exists()) and time.monotonic() < end:
+                time.sleep(0.02)
+            self.assertFalse(registration.exists(), "watcher survived its server")
+            self.assertEqual(receipt.read_text().split()[0], "143")
+            for pid in (gh, grandchild):
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+        finally:
+            # Git Tools owns and reaps its query group, including on a failed test.
+            if registration.exists():
+                try:
+                    os.kill(watcher, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
 
 
 if __name__ == "__main__":

@@ -190,9 +190,9 @@ timeout above the watch limit plus time for final queries (21,900 seconds for th
 default six-hour watch). The call returns the watcher's exit code and combined
 output, including its terminal report, plus elapsed time and a UTC observation
 timestamp. The response preserves terminal PR status lines separately and keeps
-the last 32 KiB of combined output with a truncation flag. Closing the
-connection or cancelling the request stops its
-watch. The shell command above needs no Python or MCP client.
+the last 32 KiB of combined output with a truncation flag. Cancelling the
+request, closing the connection, or losing the MCP server stops its watch.
+The shell command above needs no Python or MCP client.
 
 ### `git pr-open`
 

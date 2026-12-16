@@ -180,8 +180,8 @@ time for final queries, for example 21900 seconds for the full six hours.
 The tool returns the watcher's exit code and the last 32 KiB of its combined
 output, a separate array of terminal PR status lines, an output truncation
 flag, elapsed milliseconds, and a UTC timestamp
-for when the result was observed. Cancellation or connection closure stops
-the watcher started for that request.
+for when the result was observed. Cancellation, connection closure, or loss
+of the MCP server stops the watcher started for that request.
 .SH WAITING
 A one-shot run judges a single moment, so anything that needs time to settle
 reports as pending. With

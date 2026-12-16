@@ -9,10 +9,14 @@ import re
 import signal
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 WATCHER = Path(__file__).resolve().parents[1] / "bin" / "git-pr-watch"
+PARENT_PIPE = "_GIT_TOOLS_PR_WATCH_PARENT_PIPE"
 MAX_WAIT = 21600  # Match the watcher's default upper bound.
 MAX_TARGETS = 20
 MAX_PR_NUMBER = 2147483647  # GitHub GraphQL Int.
@@ -151,6 +155,14 @@ async def stop(process: asyncio.subprocess.Process, finished: asyncio.Task) -> N
             raise RuntimeError("Stopped waiting for watcher cleanup after SIGKILL.")
 
 
+@contextmanager
+def pipe_files() -> Iterator[tuple[BinaryIO, BinaryIO]]:
+    """Keep both ends invocation-owned until they are closed or passed to the watcher."""
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as read_end, os.fdopen(write_fd, "wb") as write_end:
+        yield read_end, write_end
+
+
 async def watch(params: dict, cancelled: asyncio.Event) -> dict | None:
     """Run one ordinary watcher with no shell intermediary."""
     cwd, targets, timeout = arguments(params)
@@ -158,8 +170,9 @@ async def watch(params: dict, cancelled: asyncio.Event) -> dict | None:
         return None
     started = time.monotonic()
     reader = asyncio.StreamReader()
-    read_fd, write_fd = os.pipe()
-    with os.fdopen(read_fd, "rb") as read_end, os.fdopen(write_fd, "wb") as write_end:
+    # Hold the liveness writer only in this process. An explicit pipe keeps
+    # asyncio's process wait independent of descriptors retained by children.
+    with pipe_files() as (parent_read, _parent_write), pipe_files() as (read_end, write_end):
         pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
             lambda: asyncio.StreamReaderProtocol(reader),
             read_end,
@@ -173,11 +186,13 @@ async def watch(params: dict, cancelled: asyncio.Event) -> dict | None:
                 "--",
                 *map(str, targets),
                 cwd=cwd,
-                stdin=asyncio.subprocess.DEVNULL,
+                stdin=parent_read,
                 stdout=write_end,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
+                env={**os.environ, PARENT_PIPE: sys.executable},
             )
+            parent_read.close()
             write_end.close()
             output = asyncio.create_task(capture(reader, targets))
             finished = asyncio.create_task(process.wait())

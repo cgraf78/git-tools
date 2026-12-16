@@ -50,6 +50,23 @@ sys.exit(number if number in (1, 2, 3, 8) else 0)
 """
 
 
+def process_is_live(pid: int) -> bool:
+    """A container may leave a terminated orphan as a zombie until PID 1 reaps it."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    if Path("/proc/self/stat").exists():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except FileNotFoundError:
+            return False
+        return stat.rsplit(") ", 1)[1][0] not in "XZ"
+    result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    state = result.stdout.strip()
+    return not state.startswith(("X", "Z")) if state else result.returncode != 1
+
+
 class Client:
     """Read newline JSON without hiding buffered lines from the deadline."""
 
@@ -345,14 +362,17 @@ else:
                 time.sleep(0.02)
             self.assertFalse(registration.exists(), "watcher survived its server")
             self.assertEqual(receipt.read_text().split()[0], "143")
-            for pid in (gh, grandchild):
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(pid, 0)
+            end = time.monotonic() + 5
+            while any(process_is_live(pid) for pid in (watcher, gh, grandchild)):
+                self.assertLess(time.monotonic(), end, "watcher or query process is still running")
+                time.sleep(0.02)
         finally:
             # Git Tools owns and reaps its query group, including on a failed test.
-            if registration.exists():
+            for pid in (watcher, gh, grandchild):
+                if not process_is_live(pid):
+                    continue
                 try:
-                    os.kill(watcher, signal.SIGTERM)
+                    os.kill(pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
 

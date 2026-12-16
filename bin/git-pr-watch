@@ -1677,9 +1677,9 @@ _state_finish() {
 # A separate shell can notice EOF while this watcher is blocked on a GitHub
 # query. Check its current parent before signaling so an already orphaned
 # reader cannot signal an unrelated process after the watcher has exited.
-if [[ -n "${_GIT_TOOLS_PR_WATCH_PARENT_PIPE:-}" && "$_wait" == 1 ]]; then
-  _mcp_python=$_GIT_TOOLS_PR_WATCH_PARENT_PIPE
-  unset _GIT_TOOLS_PR_WATCH_PARENT_PIPE
+if [[ -n "${_GIT_TOOLS_PR_WATCH_LIVENESS_PYTHON:-}" && "$_wait" == 1 ]]; then
+  _mcp_python=$_GIT_TOOLS_PR_WATCH_LIVENESS_PYTHON
+  unset _GIT_TOOLS_PR_WATCH_LIVENESS_PYTHON
   "$_mcp_python" -I -c '
 import os, signal, sys
 while sys.stdin.buffer.read(8192):

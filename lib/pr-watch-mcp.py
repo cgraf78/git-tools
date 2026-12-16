@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 WATCHER = Path(__file__).resolve().parents[1] / "bin" / "git-pr-watch"
-PARENT_PIPE = "_GIT_TOOLS_PR_WATCH_PARENT_PIPE"
+LIVENESS_PYTHON = "_GIT_TOOLS_PR_WATCH_LIVENESS_PYTHON"
 MAX_WAIT = 21600  # Match the watcher's default upper bound.
 MAX_TARGETS = 20
 MAX_PR_NUMBER = 2147483647  # GitHub GraphQL Int.
@@ -190,7 +190,7 @@ async def watch(params: dict, cancelled: asyncio.Event) -> dict | None:
                 stdout=write_end,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
-                env={**os.environ, PARENT_PIPE: sys.executable},
+                env={**os.environ, LIVENESS_PYTHON: sys.executable},
             )
             parent_read.close()
             write_end.close()

@@ -19,6 +19,28 @@ while [[ -L "$_script_path" ]]; do
 done
 _root=$(cd -P -- "$(dirname -- "$_script_path")/.." && pwd)
 # END GENERATED LAUNCHER BOOTSTRAP
+
+# Stdio transport is opt-in so ordinary shell callers never depend on Python.
+if [[ "${1:-}" == --mcp ]]; then
+  if [[ "$#" != 1 ]]; then
+    printf '%s: --mcp must be used by itself\n' "$gt_command" >&2
+    exit 2
+  fi
+  if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+    printf '%s: --mcp requires Python 3.9 or newer\n' "$gt_command" >&2
+    exit 2
+  fi
+  # Git can pass repository-local overrides to external subcommands. This
+  # server may watch from a different checkout on every request.
+  # shellcheck disable=SC1091
+  . "$_root/lib/git-tools-git.sh"
+  _local_git_env=$(git rev-parse --local-env-vars) || exit 2
+  while IFS= read -r _name; do
+    [[ -z "$_name" ]] || unset "$_name"
+  done <<<"$_local_git_env"
+  exec python3 -I "$_root/lib/pr-watch-mcp.py"
+fi
+
 # shellcheck disable=SC1091
 . "$_root/lib/git-tools-pr.sh"
 # shellcheck disable=SC1091
@@ -27,12 +49,14 @@ _root=$(cd -P -- "$(dirname -- "$_script_path")/.." && pwd)
 _usage() {
   cat <<'EOF'
 Usage: git pr-watch [options] [<number|url|branch> ...]
+       git pr-watch --mcp
 
 Report whether GitHub pull requests are green, merged, or need action.
 Without a target, uses the pull request for the current branch. Every target
 must belong to the current checkout's repository; at most 20 per run.
 
 Options:
+      --mcp              Serve one PR watch tool over MCP stdio (Python 3.9+).
   -w, --wait            Keep checking until a pull request needs action, every
                         pull request is done, or the rest are stalled.
       --timeout <sec>   With --wait, stop after this long (default: 6 hours,

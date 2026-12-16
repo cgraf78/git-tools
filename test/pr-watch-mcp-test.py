@@ -32,7 +32,7 @@ if number in (10, 11, 12):
     while 1:
         time.sleep(1)
 if number == 20:
-    print("pr=20 state=action reason=failed head=123456789abc")
+    print("pr=20 state=action reason=failed head=123456789abc extra=future")
     print("old output " * 10000)
 if number == 21:
     subprocess.Popen(
@@ -40,6 +40,8 @@ if number == 21:
          "import time; from pathlib import Path; time.sleep(5); Path('released-pipe').touch()"],
         start_new_session=True,
     )
+if number == 99:
+    print("pr=99 state=done reason=green head=abcdef012345")
 print("cwd:", Path.cwd())
 print("targets:", ",".join(sys.argv[5:]))
 print("result: terminal-marker")
@@ -162,6 +164,10 @@ class WatchTransportTest(unittest.TestCase):
                 self.assertIn(f"targets: {number},42", data["output"])
                 self.assertIn(str(self.worktree.resolve()), data["output"])
                 self.assertIn("terminal-marker", data["output"])
+                if number == 99:
+                    self.assertEqual(
+                        data["pr_statuses"], ["pr=99 state=done reason=green head=abcdef012345"]
+                    )
 
     def test_output_tail_and_invalid_targets(self) -> None:
         self.call(1, 20)
@@ -170,7 +176,8 @@ class WatchTransportTest(unittest.TestCase):
         self.assertLessEqual(len(data["output"]), 32768)
         self.assertTrue(data["output"].endswith("result: terminal-marker\n"))
         self.assertEqual(
-            data["pr_statuses"], ["pr=20 state=action reason=failed head=123456789abc"]
+            data["pr_statuses"],
+            ["pr=20 state=action reason=failed head=123456789abc extra=future"],
         )
         self.call(2, -1)
         self.assertTrue(self.client.read()["result"]["isError"])

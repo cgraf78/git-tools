@@ -20,7 +20,10 @@ MAX_CALLS = 4
 OUTPUT_LIMIT = 32768
 TERM_GRACE = 2
 PROTOCOLS = ("2025-06-18", "2025-11-25")
-PR_STATUS = re.compile(rb"pr=([0-9]+) state=[a-z-]+ reason=[a-z0-9-]+ head=(?:[0-9a-f]{12}|-)")
+PR_STATUS = re.compile(
+    rb"pr=([0-9]{1,10}) state=[a-z-]+ reason=[a-z0-9-]+ head=(?:[0-9a-f]{12}|-)(?= |$)"
+)
+STATUS_LIMIT = 256
 TOOL = {
     "name": "watch_pull_requests",
     "description": (
@@ -113,12 +116,12 @@ async def capture(
         # The CLI emits terminal per-PR records before its diagnostics. Those
         # records must survive even when the diagnostics fill the whole tail.
         *lines, pending = (pending + chunk).split(b"\n")
-        pending = pending[-256:]
+        pending = pending[:STATUS_LIMIT]
         for line in lines:
-            if match := PR_STATUS.fullmatch(line):
+            if match := PR_STATUS.match(line):
                 number = int(match[1])
                 if number in wanted:
-                    statuses[number] = line.decode("ascii")
+                    statuses[number] = line[:STATUS_LIMIT].decode(errors="replace")
         tail.extend(chunk)
         if len(tail) > OUTPUT_LIMIT:
             del tail[:-OUTPUT_LIMIT]

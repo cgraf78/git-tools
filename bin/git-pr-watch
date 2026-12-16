@@ -19,6 +19,28 @@ while [[ -L "$_script_path" ]]; do
 done
 _root=$(cd -P -- "$(dirname -- "$_script_path")/.." && pwd)
 # END GENERATED LAUNCHER BOOTSTRAP
+
+# Stdio transport is opt-in so ordinary shell callers never depend on Python.
+if [[ "${1:-}" == --mcp ]]; then
+  if [[ "$#" != 1 ]]; then
+    printf '%s: --mcp must be used by itself\n' "$gt_command" >&2
+    exit 2
+  fi
+  if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+    printf '%s: --mcp requires Python 3.9 or newer\n' "$gt_command" >&2
+    exit 2
+  fi
+  # Git can pass repository-local overrides to external subcommands. This
+  # server may watch from a different checkout on every request.
+  # shellcheck disable=SC1091
+  . "$_root/lib/git-tools-git.sh"
+  _local_git_env=$(git rev-parse --local-env-vars) || exit 2
+  while IFS= read -r _name; do
+    [[ -z "$_name" ]] || unset "$_name"
+  done <<<"$_local_git_env"
+  exec python3 -I "$_root/lib/pr-watch-mcp.py"
+fi
+
 # shellcheck disable=SC1091
 . "$_root/lib/git-tools-pr.sh"
 # shellcheck disable=SC1091
@@ -27,12 +49,14 @@ _root=$(cd -P -- "$(dirname -- "$_script_path")/.." && pwd)
 _usage() {
   cat <<'EOF'
 Usage: git pr-watch [options] [<number|url|branch> ...]
+       git pr-watch --mcp
 
 Report whether GitHub pull requests are green, merged, or need action.
 Without a target, uses the pull request for the current branch. Every target
 must belong to the current checkout's repository; at most 20 per run.
 
 Options:
+      --mcp              Serve one PR watch tool over MCP stdio (Python 3.9+).
   -w, --wait            Keep checking until a pull request needs action, every
                         pull request is done, or the rest are stalled.
       --timeout <sec>   With --wait, stop after this long (default: 6 hours,
@@ -98,6 +122,15 @@ _result_done=0
 _fail_reason=internal
 # Set by _state_init once state files are in use (see "state files" below).
 _state_dir=""
+_mcp_parent_pid=""
+
+# @brief Stop the MCP liveness reader before the watcher's other jobs.
+_stop_mcp_parent_watch() {
+  [[ -n "$_mcp_parent_pid" ]] || return 0
+  kill -TERM "$_mcp_parent_pid" 2>/dev/null || true
+  wait "$_mcp_parent_pid" 2>/dev/null || true
+  _mcp_parent_pid=""
+}
 
 _csv() {
   local IFS=,
@@ -116,6 +149,7 @@ _on_exit() {
   # the state files short. What is left is bounded and makes no network call.
   trap '' INT TERM HUP PIPE
   set +e
+  _stop_mcp_parent_watch
   gt_pr_clear_gh_capture
   [[ -z "${GT_PR_ACTIONS_CACHE:-}" ]] || rm -rf -- "$GT_PR_ACTIONS_CACHE"
   [[ "$_result_done" == 1 ]] || status=2
@@ -137,6 +171,7 @@ _on_signal() {
   trap '' INT TERM HUP PIPE
   # A failed write (EPIPE) must not end the handler early under errexit.
   set +e
+  _stop_mcp_parent_watch
   # The snapshot call and its watchdog own separate process groups. The
   # interval sleep is a single process. Stop every job, allow a short grace
   # period, then kill anything still alive and reap our direct children.
@@ -1637,6 +1672,25 @@ _state_finish() {
 }
 
 # --- main --------------------------------------------------------------------
+
+# @brief Interrupt an MCP-owned watch when its server loses the sole pipe writer.
+# A separate shell can notice EOF while this watcher is blocked on a GitHub
+# query. Check its current parent before signaling so an already orphaned
+# reader cannot signal an unrelated process after the watcher has exited.
+if [[ -n "${_GIT_TOOLS_PR_WATCH_LIVENESS_PYTHON:-}" && "$_wait" == 1 ]]; then
+  _mcp_python=$_GIT_TOOLS_PR_WATCH_LIVENESS_PYTHON
+  unset _GIT_TOOLS_PR_WATCH_LIVENESS_PYTHON
+  "$_mcp_python" -I -c '
+import os, signal, sys
+while sys.stdin.buffer.read(8192):
+    pass
+watcher = int(sys.argv[1])
+if os.getppid() == watcher:
+    os.kill(watcher, signal.SIGTERM)
+' "$$" <&0 >/dev/null 2>&1 &
+  _mcp_parent_pid=$!
+  exec </dev/null
+fi
 
 # @brief Sleep up to $1 seconds, never past the deadline.
 # The sleep is a background job so a signal handler runs at once (and kills

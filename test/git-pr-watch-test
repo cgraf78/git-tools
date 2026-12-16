@@ -3153,6 +3153,11 @@ _epochs=$(
 _assert_eq "timestamps convert without date(1)" \
   "0 1706702400 1709251199 4107542400 1704067209 rejected" "$_epochs"
 
+# Exercise the optional transport when the matrix host has supported Python.
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+  python3 "$ROOT/test/pr-watch-mcp-test.py" || _fail "MCP transport tests"
+fi
+
 if ((_failures > 0)); then
   printf '%d test(s) failed\n' "$_failures" >&2
   exit 1

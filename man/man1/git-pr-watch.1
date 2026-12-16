@@ -5,6 +5,8 @@ git-pr-watch \- report whether GitHub pull requests are green, merged, or need a
 .B git pr-watch
 .RI [ options ]
 .RI [ number|url|branch " ...]"
+.br
+.B git pr-watch \-\-mcp
 .SH DESCRIPTION
 .B git pr-watch
 reads one or more GitHub pull requests and reports, for each, whether it is
@@ -162,6 +164,24 @@ seconds between checks, plus a few seconds of random jitter. The default is
 .TP
 .BR \-h ", " \-\-help
 Show help.
+.TP
+.B \-\-mcp
+Start a local MCP stdio server on Unix (Python 3.9 or newer). Use this
+option by itself. Its
+.B watch_pull_requests
+tool takes an absolute
+.I worktree
+directory, 1 to 20 explicit
+.I pull_requests
+numbers, and an optional
+.I timeout_seconds
+from 1 to 21600. Set the client timeout above the watch duration plus
+time for final queries, for example 21900 seconds for the full six hours.
+The tool returns the watcher's exit code and the last 32 KiB of its combined
+output, a separate array of terminal PR status lines, an output truncation
+flag, elapsed milliseconds, and a UTC timestamp
+for when the result was observed. Cancellation, connection closure, or loss
+of the MCP server stops the watcher started for that request.
 .SH WAITING
 A one-shot run judges a single moment, so anything that needs time to settle
 reports as pending. With

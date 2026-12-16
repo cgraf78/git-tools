@@ -182,6 +182,18 @@ action, `8` while one is pending or stalled, `3` when GitHub could not be
 read, and `2` for usage, not-found, authentication, environment, and internal
 errors.
 
+Clients that support MCP can start `git-pr-watch --mcp` as a local stdio server
+on Unix with Python 3.9 or newer. The `watch_pull_requests` tool takes the
+absolute `worktree` you pushed from and 1–20 explicit `pull_requests` numbers.
+An optional `timeout_seconds` shortens the watch. Configure the client tool
+timeout above the watch limit plus time for final queries (21,900 seconds for the
+default six-hour watch). The call returns the watcher's exit code and combined
+output, including its terminal report, plus elapsed time and a UTC observation
+timestamp. The response preserves terminal PR status lines separately and keeps
+the last 32 KiB of combined output with a truncation flag. Cancelling the
+request, closing the connection, or losing the MCP server stops its watch.
+The shell command above needs no Python or MCP client.
+
 ### `git pr-open`
 
 Pushes the current branch with upstream tracking and creates a GitHub pull

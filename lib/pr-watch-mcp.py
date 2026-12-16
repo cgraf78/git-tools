@@ -347,11 +347,13 @@ class Server:
             self.closing.set()
             closing.cancel()
             writing.cancel()
-            transport.abort()
             pipe.close()
             calls = list(self.calls.values())
             for _, cancelled in calls:
                 cancelled.set()
+            # The writer may have already closed its transport after EPIPE.
+            if not transport.is_closing():
+                transport.abort()
             await asyncio.gather(*(task for task, _ in calls))
 
 

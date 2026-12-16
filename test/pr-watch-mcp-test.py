@@ -212,6 +212,15 @@ class WatchTransportTest(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_broken_reply_pipe_reaps_child(self) -> None:
+        self.call(1, 11)
+        pid = self.pid(11)
+        self.client.process.stdout.close()
+        self.client.send("ping", 2)
+        self.assertEqual(self.client.process.wait(timeout=5), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     def test_watcher_result_does_not_wait_for_detached_helper(self) -> None:
         self.call(1, 21)
         released = self.worktree / "released-pipe"

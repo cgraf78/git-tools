@@ -1,0 +1,549 @@
+#!/usr/bin/env bash
+# Dry runs, recorded merges, and the worktree states that refuse a landing.
+# shellcheck disable=SC2154 # common.sh sets the shared variables.
+
+set -uo pipefail
+
+# shellcheck source=test/git-pr-land/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
+
+repo_dry=$(_tmpdir)
+remote_dry=$(_tmpdir)
+log_dry=$(_tmpdir)/gh.log
+_init_repo "$repo_dry" "$remote_dry"
+result=$(GH_LOG="$log_dry" PATH="$bin_dir:$PATH" _pr_land "$repo_dry" 4 --dry-run 2>&1)
+rc=$?
+_assert_contains "dry run prints merge command" "would run: gh pr merge 4 --squash" "$result"
+_assert_eq "dry run succeeds" "0" "$rc"
+_assert_contains "dry run reports what it would land" \
+  "would land PR #4 (feature -> main)" "$result"
+_assert_not_contains "dry run does not claim the PR landed" "landed PR" "$result"
+_assert_occurrences "dry run fetches the base once" 1 \
+  "would fetch refs/heads/main" "$result"
+_assert_eq "dry run keeps branch checked out" "feature" "$(git -C "$repo_dry" branch --show-current)"
+
+# After the merge, a one-shot `git pr-watch` records it in pr-watch's state, so
+# a session that asked for a watcher learns the pull request is done. Each
+# case gets its own state root.
+publish_repo=$(_tmpdir)
+publish_remote=$(_tmpdir)
+publish_log=$(_tmpdir)/gh.log
+publish_watch_log=$(_tmpdir)/watch.log
+publish_xdg=$(_tmpdir)
+publish_err=$(_tmpdir)/stderr
+_init_repo "$publish_repo" "$publish_remote"
+publish_head=$(git -C "$publish_repo" rev-parse refs/remotes/origin/feature)
+publish_rc=0
+publish_out=$(GH_LOG="$publish_log" GH_WATCH_LOG="$publish_watch_log" \
+  XDG_STATE_HOME="$publish_xdg" PATH="$bin_dir:$PATH" \
+  _pr_land "$publish_repo" 4 2>"$publish_err") || publish_rc=$?
+publish_record=$(cat "$publish_xdg/git-tools/pr-watch/done/example_repo_4" 2>/dev/null)
+_assert_eq "publish: landing succeeds" 0 "$publish_rc"
+if [[ "$publish_record" =~ ^$publish_head\ merged\ [0-9]+$ ]]; then
+  _pass "publish: the landed PR is recorded as merged"
+else
+  _fail "publish: the landed PR is recorded as merged"
+  printf '  record: %s\n' "$publish_record" >&2
+fi
+_assert_eq "publish: one pr-watch check" 4 "$(cat "$publish_watch_log")"
+_assert_eq "publish: pr-watch writes nothing to stdout" "" "$publish_out"
+_assert_not_contains "publish: no follow-up when the merge is recorded" \
+  "next:" "$(cat "$publish_err")"
+
+publish_dry_repo=$(_tmpdir)
+publish_dry_remote=$(_tmpdir)
+publish_dry_log=$(_tmpdir)/gh.log
+publish_dry_watch_log=$(_tmpdir)/watch.log
+publish_dry_xdg=$(_tmpdir)
+_init_repo "$publish_dry_repo" "$publish_dry_remote"
+result=$(GH_LOG="$publish_dry_log" GH_WATCH_LOG="$publish_dry_watch_log" \
+  XDG_STATE_HOME="$publish_dry_xdg" PATH="$bin_dir:$PATH" \
+  _pr_land "$publish_dry_repo" 4 --dry-run 2>&1)
+_assert_eq "publish: a dry run runs no pr-watch" missing \
+  "$(cat "$publish_dry_watch_log" 2>/dev/null || printf missing)"
+_assert_eq "publish: a dry run records nothing" "" "$(ls -A "$publish_dry_xdg")"
+
+# pr-watch's read can lag the merge: one retry, then the command to repeat.
+publish_lag_repo=$(_tmpdir)
+publish_lag_remote=$(_tmpdir)
+publish_lag_log=$(_tmpdir)/gh.log
+publish_lag_watch_log=$(_tmpdir)/watch.log
+publish_lag_xdg=$(_tmpdir)
+_init_repo "$publish_lag_repo" "$publish_lag_remote"
+publish_lag_rc=0
+result=$(GH_LOG="$publish_lag_log" GH_WATCH_LOG="$publish_lag_watch_log" \
+  GH_WATCH_CASE=pending XDG_STATE_HOME="$publish_lag_xdg" \
+  PATH="$bin_dir:$PATH" _pr_land "$publish_lag_repo" 4 2>&1) ||
+  publish_lag_rc=$?
+_assert_eq "publish: an unrecorded merge still lands" 0 "$publish_lag_rc"
+_assert_contains "publish: an unrecorded merge still reports the landing" \
+  "landed PR #4 (feature -> main)" "$result"
+_assert_eq "publish: pr-watch is retried once" "4 4" \
+  "$(tr '\n' ' ' <"$publish_lag_watch_log" | sed 's/ $//')"
+_assert_contains "publish: prints the command that records the merge" \
+  "git pr-land: next: git pr-watch 4" "$result"
+_assert_eq "publish: an unrecorded merge writes no done record" missing \
+  "$(cat "$publish_lag_xdg/git-tools/pr-watch/done/example_repo_4" 2>/dev/null || printf missing)"
+
+publish_off_repo=$(_tmpdir)
+publish_off_remote=$(_tmpdir)
+publish_off_log=$(_tmpdir)/gh.log
+publish_off_xdg=$(_tmpdir)
+_init_repo "$publish_off_repo" "$publish_off_remote"
+result=$(GH_LOG="$publish_off_log" GIT_PR_WATCH_STATE=0 \
+  XDG_STATE_HOME="$publish_off_xdg" PATH="$bin_dir:$PATH" \
+  _pr_land "$publish_off_repo" 4 2>&1)
+_assert_eq "publish: GIT_PR_WATCH_STATE=0 records nothing" "" "$(ls -A "$publish_off_xdg")"
+_assert_not_contains "publish: GIT_PR_WATCH_STATE=0 needs no follow-up" "next:" "$result"
+
+# The merge is recorded before any post-merge check can stop the command.
+publish_moved_repo=$(_tmpdir)
+publish_moved_remote=$(_tmpdir)
+publish_moved_log=$(_tmpdir)/gh.log
+publish_moved_xdg=$(_tmpdir)
+_init_repo "$publish_moved_repo" "$publish_moved_remote"
+publish_moved_head=$(git -C "$publish_moved_repo" rev-parse refs/remotes/origin/feature)
+publish_moved_rc=0
+result=$(GH_LOG="$publish_moved_log" GH_PR_CASE=retargeted-after-merge \
+  XDG_STATE_HOME="$publish_moved_xdg" PATH="$bin_dir:$PATH" \
+  _pr_land "$publish_moved_repo" 4 2>&1) || publish_moved_rc=$?
+_assert_eq "publish: a topology change after the merge still fails" 1 "$publish_moved_rc"
+_assert_contains "publish: a topology change after the merge is reported" \
+  "topology changed after merge" "$result"
+_assert_contains "publish: a topology change after the merge still records it" \
+  "$publish_moved_head merged " \
+  "$(cat "$publish_moved_xdg/git-tools/pr-watch/done/example_repo_4" 2>/dev/null)"
+
+repo_dry_linked=$(_tmpdir)
+remote_dry_linked=$(_tmpdir)
+main_dry_linked=$(_tmpdir)
+updater_dry_linked=$(_tmpdir)
+log_dry_linked=$(_tmpdir)/gh.log
+_init_repo "$repo_dry_linked" "$remote_dry_linked"
+git -C "$repo_dry_linked" worktree add --quiet "$main_dry_linked" main
+git clone --quiet "$remote_dry_linked" "$updater_dry_linked"
+git -C "$updater_dry_linked" config user.email test@test.com
+git -C "$updater_dry_linked" config user.name Test
+git -C "$updater_dry_linked" config core.hooksPath /dev/null
+_commit_file "$updater_dry_linked" base-2.txt base-2 base-2
+git -C "$updater_dry_linked" push --quiet origin main
+git -C "$repo_dry_linked" fetch --quiet origin
+dry_linked_base_before=$(git -C "$main_dry_linked" rev-parse HEAD)
+result=$(GH_LOG="$log_dry_linked" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo_dry_linked" 4 --dry-run --keep-branch 2>&1)
+rc=$?
+_assert_eq "linked base dry run: succeeds" "0" "$rc"
+_assert_contains "linked base dry run: prints the Git command it would run" \
+  "would run: git -C $(printf %q "$main_dry_linked") merge --quiet --ff-only --no-overwrite-ignore" "$result"
+_assert_not_contains "linked base dry run: hides the environment wrapper" \
+  "gt_git_without_local_env" "$result"
+_assert_eq "linked base dry run: does not advance base" \
+  "$dry_linked_base_before" "$(git -C "$main_dry_linked" rev-parse HEAD)"
+_assert_eq "linked base dry run: leaves base worktree on main" \
+  "main" "$(git -C "$main_dry_linked" branch --show-current)"
+
+repo_enumeration=$(_tmpdir)
+remote_enumeration=$(_tmpdir)
+main_enumeration=$(_tmpdir)
+enumeration_bin=$(_tmpdir)
+log_enumeration=$(_tmpdir)/gh.log
+_init_repo "$repo_enumeration" "$remote_enumeration"
+git -C "$repo_enumeration" worktree add --quiet "$main_enumeration" main
+printf 'dirty\n' >"$main_enumeration/untracked"
+_write_worktree_list_failure_git "$enumeration_bin"
+rc=0
+result=$(cd "$repo_enumeration" &&
+  GH_LOG="$log_enumeration" \
+    PATH="$enumeration_bin:$bin_dir:$ROOT/bin:$GT_TEST_SYSTEM_PATH" \
+    "$ROOT/bin/git-pr-land" 4 2>&1) || rc=$?
+_assert_eq "worktree enumeration failure: refuses before merge" "1" "$rc"
+_assert_contains "worktree enumeration failure: reports preflight failure" \
+  "could not inspect worktrees" "$result"
+if [[ -s "$log_enumeration" ]]; then
+  _fail "worktree enumeration failure: does not merge"
+else
+  _pass "worktree enumeration failure: does not merge"
+fi
+
+repo_ambiguous=$(_tmpdir)
+remote_ambiguous=$(_tmpdir)
+log_ambiguous=$(_tmpdir)/gh.log
+state_ambiguous=$(_tmpdir)/merged
+_init_repo "$repo_ambiguous" "$remote_ambiguous"
+result=$(GH_PR_CASE=merged-after-error GH_STATE="$state_ambiguous" GH_LOG="$log_ambiguous" \
+  PATH="$bin_dir:$PATH" _pr_land "$repo_ambiguous" 4 2>&1)
+rc=$?
+_assert_eq "ambiguous merge: reconciles merged state" "0" "$rc"
+_assert_contains "ambiguous merge: reports verified server state" \
+  "is merged despite merge command exit 1" "$result"
+_assert_contains "ambiguous merge: completes landing" "landed PR #4" "$result"
+
+repo_queued=$(_tmpdir)
+remote_queued=$(_tmpdir)
+log_queued=$(_tmpdir)/gh.log
+_init_repo "$repo_queued" "$remote_queued"
+result=$(GH_PR_CASE=queued GH_LOG="$log_queued" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo_queued" 4 2>&1)
+rc=$?
+_assert_eq "queued merge: exits nonzero while PR remains open" "1" "$rc"
+_assert_contains "queued merge: reports unmerged server state" \
+  "is not merged after merge command (state: OPEN); local cleanup skipped" "$result"
+_assert_eq "queued merge: keeps feature checked out" \
+  "feature" "$(git -C "$repo_queued" branch --show-current)"
+if git -C "$repo_queued" show-ref --verify --quiet refs/heads/feature; then
+  _pass "queued merge: preserves local feature branch"
+else
+  _fail "queued merge: preserves local feature branch"
+fi
+
+repo_rebase=$(_tmpdir)
+remote_rebase=$(_tmpdir)
+main_rebase=$(_tmpdir)
+log_rebase=$(_tmpdir)/gh.log
+_init_repo "$repo_rebase" "$remote_rebase"
+git -C "$repo_rebase" worktree add --quiet "$main_rebase" main
+_commit_file "$main_rebase" base-2.txt base-2 base-2
+git -C "$main_rebase" push --quiet origin main
+git -C "$main_rebase" rebase --exec false HEAD~1 >/dev/null 2>&1 || true
+_assert_eq "rebase reservation fixture: worktree status remains clean" \
+  "" "$(git -C "$main_rebase" status --porcelain)"
+result=$(GH_LOG="$log_rebase" PATH="$bin_dir:$PATH" _pr_land "$repo_rebase" 4 2>&1)
+rc=$?
+_assert_eq "rebase reservation: refuses before merge" "1" "$rc"
+_assert_contains "rebase reservation: reports base operation" \
+  "base worktree has rebase in progress: $(_canonical_path "$main_rebase")" "$result"
+if [[ -s "$log_rebase" ]]; then
+  _fail "rebase reservation: does not merge before refusal"
+else
+  _pass "rebase reservation: does not merge before refusal"
+fi
+
+repo_bisect=$(_tmpdir)
+remote_bisect=$(_tmpdir)
+main_bisect=$(_tmpdir)
+log_bisect=$(_tmpdir)/gh.log
+_init_repo "$repo_bisect" "$remote_bisect"
+git -C "$repo_bisect" worktree add --quiet "$main_bisect" main
+_commit_file "$main_bisect" base-2.txt base-2 base-2
+_commit_file "$main_bisect" base-3.txt base-3 base-3
+_commit_file "$main_bisect" base-4.txt base-4 base-4
+git -C "$main_bisect" push --quiet origin main
+git -C "$main_bisect" bisect start HEAD HEAD~3 >/dev/null
+_assert_eq "bisect reservation fixture: worktree status remains clean" \
+  "" "$(git -C "$main_bisect" status --porcelain)"
+result=$(GH_LOG="$log_bisect" PATH="$bin_dir:$PATH" _pr_land "$repo_bisect" 4 2>&1)
+rc=$?
+_assert_eq "bisect reservation: refuses before merge" "1" "$rc"
+_assert_contains "bisect reservation: reports base operation" \
+  "base worktree has bisect in progress: $(_canonical_path "$main_bisect")" "$result"
+if [[ -s "$log_bisect" ]]; then
+  _fail "bisect reservation: does not merge before refusal"
+else
+  _pass "bisect reservation: does not merge before refusal"
+fi
+
+# Preserve a terminal newline in the path of the current worktree. This path
+# is used both for ownership comparison and operation-state checks.
+newline_parent=$(_tmpdir)
+repo_newline="$newline_parent/current"$'\n'
+remote_newline=$(_tmpdir)
+log_newline=$(_tmpdir)/gh.log
+_init_repo "$repo_newline" "$remote_newline"
+result=$(GH_LOG="$log_newline" PATH="$bin_dir:$ROOT/bin:$GT_TEST_SYSTEM_PATH" \
+  _pr_land "$repo_newline" 4 2>&1)
+rc=$?
+_assert_eq "terminal-newline current worktree lands successfully" "0" "$rc"
+_assert_contains "terminal-newline current worktree reports landed" \
+  "landed PR #4" "$result"
+
+for current_operation in rebase bisect; do
+  operation_parent=$(_tmpdir)
+  operation_repo="$operation_parent/current-$current_operation"$'\n'
+  operation_remote=$(_tmpdir)
+  operation_log=$(_tmpdir)/gh.log
+  _init_repo "$operation_repo" "$operation_remote"
+  if [[ "$current_operation" == rebase ]]; then
+    git -C "$operation_repo" rebase --exec false HEAD~1 >/dev/null 2>&1 || true
+  else
+    _commit_file "$operation_repo" bisect-2.txt two two
+    _commit_file "$operation_repo" bisect-3.txt three three
+    git -C "$operation_repo" bisect start HEAD HEAD~2 >/dev/null
+  fi
+  _assert_eq "terminal-newline $current_operation fixture remains clean" "" \
+    "$(git -C "$operation_repo" status --porcelain)"
+  result=$(GH_LOG="$operation_log" PATH="$bin_dir:$ROOT/bin:$GT_TEST_SYSTEM_PATH" \
+    _pr_land "$operation_repo" 4 --keep-branch 2>&1)
+  rc=$?
+  _assert_eq "terminal-newline current $current_operation refuses before merge" "1" "$rc"
+  _assert_contains "terminal-newline current $current_operation reports operation" \
+    "current worktree has $current_operation in progress: ${operation_repo%$'\n'}" "$result"
+  if [[ -s "$operation_log" ]]; then
+    _fail "terminal-newline current $current_operation does not merge before refusal"
+  else
+    _pass "terminal-newline current $current_operation does not merge before refusal"
+  fi
+done
+
+repo_race=$(_tmpdir)
+remote_race=$(_tmpdir)
+feature_race=$(_tmpdir)
+log_race=$(_tmpdir)/gh.log
+_init_repo "$repo_race" "$remote_race"
+git -C "$repo_race" switch --quiet main
+result=$(GH_PR_CASE=checkout-head-after-merge GH_TEST_REPO="$repo_race" \
+  GH_WORKTREE="$feature_race" GH_LOG="$log_race" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo_race" 4 2>&1)
+rc=$?
+_assert_eq "checkout race: landing remains successful" "0" "$rc"
+# A clean linked worktree holding the landed head goes with the branch, behind
+# the same gates git cleanup-repo applies.
+_assert_contains "checkout race: removes the clean linked worktree" \
+  "removed worktree $feature_race" "$result"
+_assert_contains "checkout race: deletes the landed branch" \
+  "deleting feature (merged in PR #4)" "$result"
+
+repo_advance=$(_tmpdir)
+remote_advance=$(_tmpdir)
+log_advance=$(_tmpdir)/gh.log
+state_advance=$(_tmpdir)/merged
+oid_advance=$(_tmpdir)/advanced-oid
+_init_repo "$repo_advance" "$remote_advance"
+feature_before=$(git -C "$repo_advance" rev-parse feature)
+git -C "$repo_advance" switch --quiet main
+result=$(GH_PR_CASE=advance-head-after-merge GH_STATE="$state_advance" \
+  GH_TEST_REPO="$repo_advance" GH_ADVANCED_OID="$oid_advance" \
+  GH_LOG="$log_advance" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo_advance" 4 2>&1)
+rc=$?
+feature_after=$(cat "$oid_advance")
+_assert_eq "advanced local head: landing remains successful" "0" "$rc"
+_assert_contains "advanced local head: reports live cleanup candidate" \
+  "preserving local PR head feature at $feature_after" "$result"
+_assert_eq "advanced local head: preserves concurrent commit" "$feature_after" \
+  "$(git -C "$repo_advance" rev-parse refs/heads/feature)"
+if [[ "$feature_after" != "$feature_before" ]]; then
+  _pass "advanced local head: fixture changes the branch OID"
+else
+  _fail "advanced local head: fixture changes the branch OID"
+fi
+
+repo_remote_advance=$(_tmpdir)
+remote_remote_advance=$(_tmpdir)
+log_remote_advance=$(_tmpdir)/gh.log
+state_remote_advance=$(_tmpdir)/merged
+oid_remote_advance=$(_tmpdir)/advanced-oid
+_init_repo "$repo_remote_advance" "$remote_remote_advance"
+git -C "$repo_remote_advance" switch --quiet main
+result=$(GH_PR_CASE=advance-remote-after-merge GH_STATE="$state_remote_advance" \
+  GH_TEST_REPO="$repo_remote_advance" GH_ADVANCED_OID="$oid_remote_advance" \
+  GH_LOG="$log_remote_advance" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo_remote_advance" 4 2>&1)
+rc=$?
+remote_feature_after=$(cat "$oid_remote_advance")
+_assert_eq "advanced remote head: landing remains successful" "0" "$rc"
+_assert_contains "advanced remote head: reports manual cleanup" \
+  "delete it manually after verifying no pull request consumes it" "$result"
+_assert_eq "advanced remote head: preserves concurrent commit" "$remote_feature_after" \
+  "$(git -C "$remote_remote_advance" rev-parse refs/heads/feature)"
+# The local head still equals what landed, so it goes; the remote's newer
+# commit stays on the remote.
+_assert_eq "advanced remote head: deletes the landed local branch" \
+  "" \
+  "$(git -C "$repo_remote_advance" branch --format='%(refname:short)' --list feature)"
+
+# --keep-branch keeps the landed local head; so does a local head with commits
+# the landed head does not have, and the current worktree's own branch.
+repo_kept=$(_tmpdir)
+remote_kept=$(_tmpdir)
+log_kept=$(_tmpdir)/gh.log
+_init_repo "$repo_kept" "$remote_kept"
+result=$(GH_LOG="$log_kept" PATH="$bin_dir:$PATH" _pr_land "$repo_kept" 4 --keep-branch 2>&1)
+_assert_contains "keep-branch reports the kept local head" \
+  "preserving local PR head feature at $(git -C "$repo_kept" rev-parse refs/heads/feature); --keep-branch was given" \
+  "$result"
+
+repo_linked_land=$(_tmpdir)
+remote_linked_land=$(_tmpdir)
+log_linked_land=$(_tmpdir)/gh.log
+linked_land_dir=$(_tmpdir)
+rm -rf "$linked_land_dir"
+_init_repo "$repo_linked_land" "$remote_linked_land"
+git -C "$repo_linked_land" switch --quiet main
+git -C "$repo_linked_land" worktree add --quiet "$linked_land_dir" feature
+result=$(GH_LOG="$log_linked_land" PATH="$bin_dir:$PATH" \
+  _pr_land "$linked_land_dir" 4 2>&1)
+_assert_contains "landing from the head's own worktree keeps that branch" \
+  "keeping feature; checked out in the current worktree" "$result"
+_assert_eq "landing from the head's own worktree keeps it on disk" present \
+  "$(if [[ -d "$linked_land_dir" ]]; then printf present; else printf missing; fi)"
+
+repo_dirty_land=$(_tmpdir)
+remote_dirty_land=$(_tmpdir)
+log_dirty_land=$(_tmpdir)/gh.log
+dirty_land_dir=$(_tmpdir)
+rm -rf "$dirty_land_dir"
+_init_repo "$repo_dirty_land" "$remote_dirty_land"
+git -C "$repo_dirty_land" switch --quiet main
+git -C "$repo_dirty_land" worktree add --quiet "$dirty_land_dir" feature
+printf 'local notes\n' >"$dirty_land_dir/notes.txt"
+result=$(GH_LOG="$log_dirty_land" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo_dirty_land" 4 2>&1)
+_assert_contains "a worktree with local content keeps the landed branch" \
+  "skipping feature; worktree has hidden local content: $dirty_land_dir" "$result"
+_assert_eq "a worktree with local content keeps its files" "local notes" \
+  "$(cat "$dirty_land_dir/notes.txt" 2>/dev/null)"
+
+# An older local head lost nothing to the landing, but only a branch that
+# tracks the PR head is that PR's earlier snapshot; a same-named branch that
+# does not (another fork's PR, a new local branch) is left alone.
+repo_older=$(_tmpdir)
+remote_older=$(_tmpdir)
+log_older=$(_tmpdir)/gh.log
+_init_repo "$repo_older" "$remote_older"
+git -C "$repo_older" switch --quiet main
+git -C "$repo_older" branch --quiet -f feature main
+result=$(GH_PR_HEAD_OID=$(git -C "$repo_older" rev-parse refs/remotes/origin/feature) \
+  GH_LOG="$log_older" PATH="$bin_dir:$PATH" _pr_land "$repo_older" 4 2>&1)
+_assert_contains "an older local head tracking the PR head is deleted" \
+  "deleting feature (merged in PR #4)" "$result"
+
+repo_untracked=$(_tmpdir)
+remote_untracked=$(_tmpdir)
+log_untracked=$(_tmpdir)/gh.log
+_init_repo "$repo_untracked" "$remote_untracked"
+git -C "$repo_untracked" switch --quiet main
+git -C "$repo_untracked" branch --quiet -f feature main
+git -C "$repo_untracked" branch --quiet --unset-upstream feature
+untracked_oid=$(git -C "$repo_untracked" rev-parse refs/heads/feature)
+result=$(GH_PR_HEAD_OID=$(git -C "$repo_untracked" rev-parse refs/remotes/origin/feature) \
+  GH_LOG="$log_untracked" PATH="$bin_dir:$PATH" _pr_land "$repo_untracked" 4 2>&1)
+_assert_contains "an older same-named head that does not track the PR is kept" \
+  "preserving local PR head feature at $untracked_oid; it is older than the landed head" \
+  "$result"
+_assert_eq "an untracked same-named head survives" "$untracked_oid" \
+  "$(git -C "$repo_untracked" rev-parse refs/heads/feature)"
+
+# A PR whose structured head OID is absent from the live remote must fail before
+# merge. There is no exact commit to pin or a safe cleanup snapshot to take.
+repo_remote_create=$(_tmpdir)
+remote_remote_create=$(_tmpdir)
+log_remote_create=$(_tmpdir)/gh.log
+state_remote_create=$(_tmpdir)/merged
+_init_repo "$repo_remote_create" "$remote_remote_create"
+remote_create_oid=$(git -C "$repo_remote_create" rev-parse refs/heads/feature)
+git -C "$repo_remote_create" push --quiet origin --delete feature
+git -C "$repo_remote_create" fetch --quiet --prune origin
+git -C "$repo_remote_create" switch --quiet main
+remote_create_rc=0
+remote_create_output=$(GH_PR_HEAD_OID="$remote_create_oid" \
+  GH_PR_CASE=create-remote-after-merge \
+  GH_STATE="$state_remote_create" GH_TEST_REPO="$repo_remote_create" \
+  GH_LOG="$log_remote_create" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo_remote_create" 4 2>&1) || remote_create_rc=$?
+_assert_eq "absent remote head: exits nonzero before merge" "1" "$remote_create_rc"
+_assert_contains "absent remote head: reports exact-head failure" \
+  "remote PR head does not exist" "$remote_create_output"
+if git -C "$remote_remote_create" show-ref --verify --quiet \
+  refs/heads/feature; then
+  _fail "absent remote head: does not merge or create a branch"
+else
+  _pass "absent remote head: does not merge or create a branch"
+fi
+
+# Remote cleanup is based on authoritative remote state. An operational
+# ls-remote failure must stop before the irreversible GitHub merge.
+repo_remote_lookup_failure=$(_tmpdir)
+remote_remote_lookup_failure=$(_tmpdir)
+log_remote_lookup_failure=$(_tmpdir)/gh.log
+remote_lookup_failure_bin=$(_tmpdir)
+_init_repo "$repo_remote_lookup_failure" "$remote_remote_lookup_failure"
+cat >"$remote_lookup_failure_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"refs/heads/feature"* &&
+  ("${1:-}" == ls-remote || "${5:-}" == ls-remote) ]]; then
+  exit 88
+fi
+exec "$GIT_TEST_PROXY" "$@"
+EOF
+chmod +x "$remote_lookup_failure_bin/git"
+remote_lookup_failure_rc=0
+remote_lookup_failure_output=$(cd "$repo_remote_lookup_failure" &&
+  GH_LOG="$log_remote_lookup_failure" \
+    GIT_TEST_PROXY="$bin_dir/git" \
+    PATH="$remote_lookup_failure_bin:$bin_dir:$ROOT/bin:$GT_TEST_SYSTEM_PATH" \
+    "$ROOT/bin/git-pr-land" 4 2>&1) || remote_lookup_failure_rc=$?
+_assert_eq "remote lookup failure: refuses before merge" \
+  "1" "$remote_lookup_failure_rc"
+_assert_contains "remote lookup failure: reports snapshot error" \
+  "could not snapshot remote branch origin/feature" "$remote_lookup_failure_output"
+if [[ -s "$log_remote_lookup_failure" ]]; then
+  _fail "remote lookup failure: does not merge"
+else
+  _pass "remote lookup failure: does not merge"
+fi
+
+repo_status_failure=$(_tmpdir)
+remote_status_failure=$(_tmpdir)
+log_status_failure=$(_tmpdir)/gh.log
+status_failure_bin=$(_tmpdir)
+_init_repo "$repo_status_failure" "$remote_status_failure"
+cat >"$status_failure_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == status && "${2:-}" == --porcelain ]]; then
+  exit 88
+fi
+exec "$GIT_TEST_PROXY" "$@"
+EOF
+chmod +x "$status_failure_bin/git"
+result=$(cd "$repo_status_failure" && GH_LOG="$log_status_failure" \
+  GIT_TEST_PROXY="$bin_dir/git" \
+  PATH="$status_failure_bin:$bin_dir:$ROOT/bin:$GT_TEST_SYSTEM_PATH" \
+  "$ROOT/bin/git-pr-land" 4 2>&1)
+rc=$?
+_assert_eq "status failure: refuses before merge" "1" "$rc"
+_assert_contains "status failure: reports inspection error" \
+  "could not inspect worktree status" "$result"
+if [[ -s "$log_status_failure" ]]; then
+  _fail "status failure: does not merge"
+else
+  _pass "status failure: does not merge"
+fi
+
+repo_operation_failure=$(_tmpdir)
+remote_operation_failure=$(_tmpdir)
+main_operation_failure=$(_tmpdir)
+log_operation_failure=$(_tmpdir)/gh.log
+operation_failure_bin=$(_tmpdir)
+_init_repo "$repo_operation_failure" "$remote_operation_failure"
+git -C "$repo_operation_failure" worktree add --quiet "$main_operation_failure" main
+_commit_file "$main_operation_failure" base-2.txt base-2 base-2
+git -C "$main_operation_failure" push --quiet origin main
+git -C "$main_operation_failure" rebase --exec false HEAD~1 >/dev/null 2>&1 || true
+cat >"$operation_failure_bin/git" <<'EOF'
+#!/usr/bin/env bash
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
+for arg in "$@"; do
+  [[ "$arg" != rebase-merge ]] || exit 88
+done
+if [[ "${1:-} ${2:-} ${3:-}" == "remote get-url --all" ]]; then
+  "$real" config --get-all "remote.${4:-}.url"
+  exit $?
+fi
+exec "$GIT_TEST_PROXY" "$@"
+EOF
+chmod +x "$operation_failure_bin/git"
+result=$(cd "$repo_operation_failure" && GH_LOG="$log_operation_failure" \
+  GIT_TEST_PROXY="$bin_dir/git" \
+  PATH="$operation_failure_bin:$bin_dir:$ROOT/bin:$GT_TEST_SYSTEM_PATH" \
+  "$ROOT/bin/git-pr-land" 4 2>&1)
+rc=$?
+_assert_eq "operation probe failure: refuses before merge" "1" "$rc"
+_assert_contains "operation probe failure: reports inspection error" \
+  "could not inspect current worktree operation" "$result"
+if [[ -s "$log_operation_failure" ]]; then
+  _fail "operation probe failure: does not merge"
+else
+  _pass "operation probe failure: does not merge"
+fi
+
+gt_test_part_finish "$_failures"

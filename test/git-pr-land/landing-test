@@ -1,0 +1,697 @@
+#!/usr/bin/env bash
+# Landing a pull request, and the refusals that follow on the landed repository.
+# shellcheck disable=SC2154 # common.sh sets the shared variables.
+
+set -uo pipefail
+
+# shellcheck source=test/git-pr-land/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
+
+repo=$(_tmpdir)
+remote=$(_tmpdir)
+log=$(_tmpdir)/gh.log
+_init_repo "$repo" "$remote"
+head_oid=$(git -C "$repo" rev-parse refs/remotes/origin/feature)
+
+result=$(GH_LOG="$log" PATH="$bin_dir:$PATH" _pr_land "$repo" 4 2>&1)
+_assert_contains "merges ready PR" "merging PR #4 with squash" "$result"
+_assert_eq "uses squash merge without unleased server deletion" \
+  "pr merge 4 --squash --match-head-commit $head_oid --repo github.test/example/repo" \
+  "$(cat "$log")"
+_assert_eq "syncs base branch" "main" "$(git -C "$repo" branch --show-current)"
+if git -C "$repo" show-ref --verify --quiet refs/heads/feature; then
+  _fail "deletes the landed local feature branch"
+else
+  _pass "deletes the landed local feature branch"
+fi
+_assert_contains "reports the landed local branch deletion" \
+  "deleting feature (merged in PR #4)" \
+  "$result"
+if git -C "$remote" show-ref --verify --quiet refs/heads/feature; then
+  _pass "preserves remote feature branch for manual cleanup"
+else
+  _fail "preserves remote feature branch for manual cleanup"
+fi
+_assert_contains "reports manual remote cleanup candidate" \
+  "preserving remote PR head feature at $head_oid; delete it manually" \
+  "$result"
+
+_assert_final_inventory_preserves_branch() {
+  local inventory_case="$1" expected_message="$2"
+  local case_repo case_remote case_log case_output
+
+  case_repo=$(_tmpdir)
+  case_remote=$(_tmpdir)
+  case_log=$(_tmpdir)/gh.log
+  _init_repo "$case_repo" "$case_remote"
+  case_output=$(GH_DELETE_INVENTORY="$inventory_case" GH_LOG="$case_log" \
+    PATH="$bin_dir:$PATH" _pr_land "$case_repo" 4 2>&1)
+  _assert_contains "final inventory preserves branch: $inventory_case" \
+    "$expected_message" "$case_output"
+  if git -C "$case_remote" show-ref --verify --quiet refs/heads/feature; then
+    _pass "final inventory keeps remote branch: $inventory_case"
+  else
+    _fail "final inventory keeps remote branch: $inventory_case"
+  fi
+}
+
+_assert_final_inventory_preserves_branch dependent \
+  "delete it manually after verifying no pull request consumes it"
+_assert_final_inventory_preserves_branch shared-head \
+  "delete it manually after verifying no pull request consumes it"
+_assert_final_inventory_preserves_branch failure \
+  "delete it manually after verifying no pull request consumes it"
+_assert_final_inventory_preserves_branch overflow \
+  "delete it manually after verifying no pull request consumes it"
+
+unrelated_repo=$(_tmpdir)
+unrelated_remote=$(_tmpdir)
+unrelated_log=$(_tmpdir)/gh.log
+_init_repo "$unrelated_repo" "$unrelated_remote"
+GH_DELETE_INVENTORY=unrelated GH_LOG="$unrelated_log" PATH="$bin_dir:$PATH" \
+  _pr_land "$unrelated_repo" 4 >/dev/null 2>&1
+if git -C "$unrelated_remote" show-ref --verify --quiet refs/heads/feature; then
+  _pass "unrelated new PR cannot trigger automatic branch cleanup"
+else
+  _fail "unrelated new PR cannot trigger automatic branch cleanup"
+fi
+
+ambient_repo=$(_tmpdir)
+ambient_origin=$(_tmpdir)
+ambient_bin=$(_tmpdir)
+ambient_log=$(_tmpdir)/gh.log
+ambient_route_log=$(_tmpdir)/route.log
+_init_repo "$ambient_repo" "$ambient_origin"
+_write_gh_stub "$ambient_bin"
+ambient_head_oid=$(git -C "$ambient_repo" rev-parse refs/remotes/origin/feature)
+ambient_output=$(GH_REPO=github.test/foreign/repo GH_HOST=foreign.test \
+  GH_LOG="$ambient_log" GH_ROUTE_LOG="$ambient_route_log" \
+  PATH="$ambient_bin:$PATH" _pr_land "$ambient_repo" 4 2>&1)
+_assert_contains "ambient routing cannot redirect numeric landing" \
+  "landed PR #4" "$ambient_output"
+_assert_contains "merge mutation is pinned to the checkout repository" \
+  "repo=github.test/example/repo host=github.test pr merge 4 --squash --match-head-commit $ambient_head_oid" \
+  "$(<"$ambient_route_log")"
+
+# Base tracking configuration is not trusted for an irreversible merge. Resolve
+# the unique fetch remote mapped to the checkout repository instead.
+base_route_repo=$(_tmpdir)
+base_route_origin=$(_tmpdir)
+base_route_other=$(_tmpdir)
+base_route_bin=$(_tmpdir)
+base_route_log=$(_tmpdir)/gh.log
+_init_repo "$base_route_repo" "$base_route_origin"
+git init -q --bare --initial-branch=main "$base_route_other"
+git -C "$base_route_repo" config "url.$base_route_other.insteadOf" \
+  https://github.test/other/repo.git
+git -C "$base_route_repo" remote add other https://github.test/other/repo.git
+git -C "$base_route_repo" config branch.main.remote other
+_write_gh_stub "$base_route_bin"
+base_route_output=$(GH_LOG="$base_route_log" PATH="$base_route_bin:$PATH" \
+  _pr_land "$base_route_repo" 4 2>&1)
+_assert_contains "landing ignores a mismatched base tracking remote" \
+  "syncing main from origin" "$base_route_output"
+_assert_contains "landing with mismatched tracking still completes" \
+  "landed PR #4" "$base_route_output"
+
+# Base preflight and synchronization must fetch refs/heads/main from the exact
+# validated repository URL. A named remote refspec maps a decoy branch onto the
+# usual tracking name, while colliding tags try to capture every historical
+# short spelling used by the implementation.
+exact_base_repo=$(_tmpdir)
+exact_base_remote=$(_tmpdir)
+exact_base_updater=$(_tmpdir)
+exact_base_log=$(_tmpdir)/gh.log
+_init_repo "$exact_base_repo" "$exact_base_remote"
+git -C "$exact_base_repo" push -q origin \
+  refs/heads/main:refs/heads/decoy
+git clone -q "$exact_base_remote" "$exact_base_updater"
+git -C "$exact_base_updater" config user.email test@test.com
+git -C "$exact_base_updater" config user.name Test
+git -C "$exact_base_updater" config core.hooksPath /dev/null
+_commit_file "$exact_base_updater" base-advance.txt advanced "advance base"
+git -C "$exact_base_updater" push -q origin main
+exact_remote_main=$(git -C "$exact_base_remote" rev-parse refs/heads/main)
+git -C "$exact_base_repo" config --unset-all remote.origin.fetch
+git -C "$exact_base_repo" config --add remote.origin.fetch \
+  '+refs/heads/decoy:refs/remotes/origin/main'
+git -C "$exact_base_repo" tag main refs/heads/feature
+git -C "$exact_base_repo" tag origin/main refs/heads/feature
+git -C "$exact_base_repo" tag upstream/main refs/heads/feature
+exact_base_output=$(GH_LOG="$exact_base_log" PATH="$bin_dir:$PATH" \
+  _pr_land "$exact_base_repo" 4 2>&1)
+_assert_contains "exact base fetch lands despite refspec and tag collisions" \
+  "landed PR #4" "$exact_base_output"
+_assert_eq "post-merge sync uses the exact remote main OID" \
+  "$exact_remote_main" \
+  "$(git -C "$exact_base_repo" rev-parse refs/heads/main)"
+
+foreign_repo=$(_tmpdir)
+foreign_origin=$(_tmpdir)
+foreign_bin=$(_tmpdir)
+foreign_log=$(_tmpdir)/gh.log
+_init_repo "$foreign_repo" "$foreign_origin"
+_write_gh_stub "$foreign_bin"
+foreign_rc=0
+foreign_output=$(GH_LOG="$foreign_log" GH_PR_CASE=foreign-target \
+  GT_CURRENT_REPO_IDENTITY=github.test/foreign/repo \
+  PATH="$foreign_bin:$PATH" _pr_land "$foreign_repo" \
+  https://github.test/foreign/repo/pull/4 2>&1) || foreign_rc=$?
+_assert_contains "foreign same-number PR URL is rejected" \
+  "target pull request belongs to a different repository" "$foreign_output"
+if [[ "$foreign_rc" != 0 && ! -e "$foreign_log" ]]; then
+  _pass "foreign PR URL causes no GitHub mutation"
+else
+  _fail "foreign PR URL causes no GitHub mutation"
+fi
+
+_assert_rejected_record_before_merge() {
+  local case_name="$1"
+  local target="${2:-4}"
+  local case_repo case_origin case_bin case_log case_rc=0
+
+  case_repo=$(_tmpdir)
+  case_origin=$(_tmpdir)
+  case_bin=$(_tmpdir)
+  case_log=$(_tmpdir)/gh.log
+  _init_repo "$case_repo" "$case_origin"
+  _write_gh_stub "$case_bin"
+  GH_LOG="$case_log" GH_PR_CASE="$case_name" PATH="$case_bin:$PATH" \
+    _pr_land "$case_repo" "$target" >/dev/null 2>&1 || case_rc=$?
+  if [[ "$case_rc" != 0 && ! -e "$case_log" ]]; then
+    _pass "rejects malformed PR before merge: $case_name"
+  else
+    _fail "rejects malformed PR before merge: $case_name"
+  fi
+  _assert_eq "malformed PR preserves remote main: $case_name" \
+    "$(git -C "$case_repo" rev-parse refs/remotes/origin/main)" \
+    "$(git -C "$case_origin" rev-parse refs/heads/main)"
+}
+
+for malformed_case in number-url-mismatch explicit-target-rebound \
+  wrong-same-repo-head wrong-cross-repo-head malformed-draft malformed-cross \
+  malformed-head malformed-base same-head-base; do
+  _assert_rejected_record_before_merge "$malformed_case"
+done
+
+_assert_rejected_record_before_merge branch-target-rebound feature/expected
+_assert_rejected_record_before_merge branch-target-rebound example:feature
+
+expected_repo=$(_tmpdir)
+expected_origin=$(_tmpdir)
+expected_bin=$(_tmpdir)
+expected_log=$(_tmpdir)/gh.log
+_init_repo "$expected_repo" "$expected_origin"
+_write_gh_stub "$expected_bin"
+expected_head_oid=$(git -C "$expected_repo" rev-parse refs/remotes/origin/feature)
+expected_rc=0
+GH_LOG="$expected_log" PATH="$expected_bin:$PATH" \
+  _pr_land "$expected_repo" 4 \
+  --expect-topology "$(printf '4\tfeature\t%s\trelease\texample/repo\tfalse\thttps://github.test/example/repo/pull/4' "$expected_head_oid")" \
+  >/dev/null 2>&1 || expected_rc=$?
+_assert_eq "stale expected landing topology exits nonzero" "1" "$expected_rc"
+if [[ ! -e "$expected_log" ]]; then
+  _pass "stale expected landing topology causes no merge"
+else
+  _fail "stale expected landing topology causes no merge"
+fi
+
+post_repo=$(_tmpdir)
+post_origin=$(_tmpdir)
+post_bin=$(_tmpdir)
+post_log=$(_tmpdir)/gh.log
+post_state=$(_tmpdir)/state
+_init_repo "$post_repo" "$post_origin"
+post_feature_before=$(git -C "$post_origin" rev-parse refs/heads/feature)
+_write_gh_stub "$post_bin"
+post_rc=0
+GH_LOG="$post_log" GH_STATE="$post_state" \
+  GH_PR_CASE=post-action-rebound PATH="$post_bin:$PATH" \
+  _pr_land "$post_repo" 4 >/dev/null 2>&1 || post_rc=$?
+_assert_eq "post-action rebound stops landing" "1" "$post_rc"
+_assert_eq "post-action rebound performs only the intended merge" \
+  "pr merge 4 --squash --match-head-commit $post_feature_before --repo github.test/example/repo" \
+  "$(cat "$post_log")"
+_assert_eq "post-action rebound preserves remote cleanup target" \
+  "$post_feature_before" \
+  "$(git -C "$post_origin" rev-parse refs/heads/feature 2>/dev/null || printf missing)"
+
+# A fork PR's head name is not proof that the base repository's same-named ref
+# is the PR head. With no configured remote mapping to the fork repository,
+# preserve remote state and report the conservative skip.
+fork_repo=$(_tmpdir)
+fork_origin=$(_tmpdir)
+fork_bin=$(_tmpdir)
+fork_log=$(_tmpdir)/gh.log
+_init_repo "$fork_repo" "$fork_origin"
+_write_gh_stub "$fork_bin"
+fork_origin_before=$(git -C "$fork_origin" rev-parse refs/heads/feature)
+fork_output=$(GH_LOG="$fork_log" GH_PR_CASE=fork \
+  PATH="$fork_bin:$PATH" _pr_land "$fork_repo" 4 2>&1)
+fork_rc=$?
+_assert_eq "fork head: landing completes conservatively" "0" "$fork_rc"
+_assert_contains "fork head: reports unmapped remote preservation" \
+  "preserving remote PR head feature; no configured remote maps to forker/repo" \
+  "$fork_output"
+_assert_eq "fork head: preserves same-named base-repository branch" \
+  "$fork_origin_before" \
+  "$(git -C "$fork_origin" rev-parse refs/heads/feature)"
+
+# When a configured remote maps exactly to the fork repository, clean up that
+# push target with a lease while still preserving the base repository collision.
+mapped_fork_repo=$(_tmpdir)
+mapped_fork_origin=$(_tmpdir)
+mapped_fork_remote=$(_tmpdir)
+mapped_fork_bin=$(_tmpdir)
+mapped_fork_log=$(_tmpdir)/gh.log
+_init_repo "$mapped_fork_repo" "$mapped_fork_origin"
+git init -q --bare --initial-branch=main "$mapped_fork_remote"
+git -C "$mapped_fork_repo" config "url.$mapped_fork_remote.insteadOf" \
+  https://github.test/forker/repo.git
+git -C "$mapped_fork_repo" remote add fork \
+  https://github.test/forker/repo.git
+git -C "$mapped_fork_repo" push --quiet fork feature
+git -C "$mapped_fork_repo" config branch.feature.remote fork
+_write_gh_stub "$mapped_fork_bin"
+mapped_origin_before=$(git -C "$mapped_fork_origin" rev-parse refs/heads/feature)
+mapped_fork_output=$(GH_LOG="$mapped_fork_log" GH_PR_CASE=fork \
+  PATH="$mapped_fork_bin:$PATH" _pr_land "$mapped_fork_repo" 4 2>&1)
+mapped_fork_rc=$?
+_assert_eq "mapped fork head: landing completes" "0" "$mapped_fork_rc"
+_assert_contains "mapped fork head: reports completion" \
+  "landed PR #4" "$mapped_fork_output"
+_assert_eq "mapped fork head: preserves base-repository collision" \
+  "$mapped_origin_before" \
+  "$(git -C "$mapped_fork_origin" rev-parse refs/heads/feature)"
+if git -C "$mapped_fork_remote" show-ref --verify --quiet refs/heads/feature; then
+  _pass "mapped fork head: preserves exact fork remote branch"
+else
+  _fail "mapped fork head: preserves exact fork remote branch"
+fi
+
+# Git URL rewrite rules apply after the configured remote URL is read. Never
+# trust an effective push target whose normalized repository identity differs
+# from the structured PR head repository.
+redirect_repo=$(_tmpdir)
+redirect_origin=$(_tmpdir)
+redirect_unrelated=$(_tmpdir)
+redirect_bin=$(_tmpdir)
+redirect_log=$(_tmpdir)/gh.log
+_init_repo "$redirect_repo" "$redirect_origin"
+git init -q --bare --initial-branch=main "$redirect_unrelated"
+git -C "$redirect_repo" push --quiet "$redirect_unrelated" \
+  refs/heads/feature:refs/heads/feature
+redirect_before=$(git -C "$redirect_unrelated" rev-parse refs/heads/feature)
+git -C "$redirect_repo" config \
+  "url.$redirect_unrelated.pushInsteadOf" \
+  https://github.test/example/repo.git
+_write_gh_stub "$redirect_bin"
+redirect_output=$(GH_LOG="$redirect_log" PATH="$redirect_bin:$PATH" \
+  GIT_TEST_REAL_EFFECTIVE_PUSH_URL=1 \
+  _pr_land "$redirect_repo" 4 2>&1)
+_assert_contains "pushInsteadOf mismatch: reports conservative preservation" \
+  "preserving remote PR head feature; no configured remote maps to example/repo" \
+  "$redirect_output"
+_assert_eq "pushInsteadOf mismatch: preserves unrelated same-named branch" \
+  "$redirect_before" \
+  "$(git -C "$redirect_unrelated" rev-parse refs/heads/feature)"
+
+# Passing a once-expanded URL back to Git without an exact self-pin applies a
+# second pushInsteadOf rewrite and can target another repository.
+chain_repo=$(_tmpdir)
+chain_expected=$(_tmpdir)
+chain_unrelated=$(_tmpdir)
+chain_bin=$(_tmpdir)
+chain_log=$(_tmpdir)/gh.log
+chain_ssh=$(_tmpdir)/ssh
+_init_repo "$chain_repo" "$chain_expected"
+git init -q --bare --initial-branch=main "$chain_unrelated"
+git -C "$chain_repo" push --quiet "$chain_unrelated" \
+  refs/heads/feature:refs/heads/feature
+chain_unrelated_before=$(git -C "$chain_unrelated" rev-parse refs/heads/feature)
+chain_url=https://github.test/example/repo.git
+chain_effective=ssh://git@github.test/example/repo.git
+git -C "$chain_repo" remote set-url origin "$chain_url"
+git -C "$chain_repo" config "url.$chain_effective.pushInsteadOf" "$chain_url"
+_write_gh_stub "$chain_bin"
+rm -f "$chain_bin/git"
+# GIT_SSH_COMMAND is run through the shell, so uses below quote this path.
+_write_git_remote_ssh "$chain_ssh"
+chain_parameters="'url.file://$chain_unrelated.insteadOf'='$chain_effective' "
+chain_parameters+="'url.file://$chain_unrelated.pushInsteadOf'='$chain_effective'"
+git -C "$chain_repo" remote add chain-probe "$chain_effective"
+chain_bad_probe=$(GIT_CONFIG_PARAMETERS="$chain_parameters" "$GIT_TOOLS_TEST_REAL_GIT" \
+  -C "$chain_repo" remote get-url --push chain-probe)
+_assert_eq "chained pushInsteadOf fixture supplies an inherited rewrite" \
+  "file://$chain_unrelated" "$chain_bad_probe"
+
+pin_repo=$(_tmpdir)
+pin_expected=$(_tmpdir)
+pin_unrelated=$(_tmpdir)
+git init -q "$pin_repo"
+git init -q --bare --initial-branch=main "$pin_expected"
+git init -q --bare --initial-branch=main "$pin_unrelated"
+git -C "$chain_repo" push --quiet "$pin_expected" \
+  refs/heads/feature:refs/heads/feature
+git -C "$chain_repo" push --quiet "$pin_unrelated" \
+  refs/heads/feature:refs/heads/feature
+pin_oid=$(git -C "$pin_expected" rev-parse refs/heads/feature)
+pin_parameters="'url.file://$pin_unrelated.insteadOf'='$chain_effective' "
+pin_parameters+="'url.file://$pin_unrelated.pushInsteadOf'='$chain_effective'"
+(cd "$pin_repo" && GIT_CONFIG_PARAMETERS="$pin_parameters" \
+  GIT_SSH_COMMAND="$(printf %q "$chain_ssh")" GIT_TEST_SSH_REPO="$pin_expected" \
+  ROOT="$ROOT" PIN_URL="$chain_effective" PIN_OID="$pin_oid" \
+  /bin/bash -c '. "$ROOT/lib/git-tools-base.sh"; gt_push_exact_url "$PIN_URL" "--force-with-lease=refs/heads/feature:$PIN_OID" ":refs/heads/feature"') \
+  >/dev/null 2>&1 || true
+_assert_eq "exact URL push preserves an inherited rewrite target" "$pin_oid" \
+  "$(git -C "$pin_unrelated" rev-parse --verify refs/heads/feature \
+    2>/dev/null || printf missing)"
+if git -C "$pin_expected" show-ref --verify --quiet refs/heads/feature; then
+  _fail "exact URL push reaches the validated target"
+else
+  _pass "exact URL push reaches the validated target"
+fi
+chain_rc=0
+chain_output=$(cd "$chain_repo" &&
+  GH_LOG="$chain_log" PATH="$chain_bin:$ROOT/bin:$PATH" \
+    GIT_SSH_COMMAND="$(printf %q "$chain_ssh")" \
+    GIT_TEST_SSH_REPO="$chain_expected" \
+    "$GIT_TOOLS_TEST_REAL_GIT" \
+    -c "url.file://$chain_unrelated.insteadOf=$chain_effective" \
+    -c "url.file://$chain_unrelated.pushInsteadOf=$chain_effective" \
+    pr-land 4 2>&1) || chain_rc=$?
+_assert_eq "chained pushInsteadOf: rejects a redirected base remote" "1" "$chain_rc"
+_assert_contains "chained pushInsteadOf: reports repository mismatch" \
+  "could not resolve one exact fetch remote for the base repository" "$chain_output"
+_assert_eq "chained pushInsteadOf: preserves the second rewrite target" \
+  "$chain_unrelated_before" \
+  "$(git -C "$chain_unrelated" rev-parse --verify refs/heads/feature \
+    2>/dev/null || printf missing)"
+if git -C "$chain_expected" show-ref --verify --quiet refs/heads/feature; then
+  _pass "chained pushInsteadOf: preserves the expected target"
+else
+  _fail "chained pushInsteadOf: preserves the expected target"
+fi
+
+# `git push <remote>` writes to every configured push URL. Multiple targets are
+# therefore never eligible for automatic cleanup, even when names normalize to
+# the expected repository identity.
+multi_repo=$(_tmpdir)
+multi_origin=$(_tmpdir)
+multi_bin=$(_tmpdir)
+multi_log=$(_tmpdir)/gh.log
+_init_repo "$multi_repo" "$multi_origin"
+multi_before=$(git -C "$multi_origin" rev-parse refs/heads/feature)
+git -C "$multi_repo" config --add remote.origin.pushurl \
+  https://github.test/example/repo.git
+git -C "$multi_repo" config --add remote.origin.pushurl \
+  ssh://git@github.test/example/repo.git
+_write_gh_stub "$multi_bin"
+multi_output=$(GH_LOG="$multi_log" PATH="$multi_bin:$PATH" \
+  _pr_land "$multi_repo" 4 2>&1)
+_assert_contains "multiple push URLs: reports conservative preservation" \
+  "preserving remote PR head feature; no configured remote maps to example/repo" \
+  "$multi_output"
+_assert_eq "multiple push URLs: preserves the remote branch" "$multi_before" \
+  "$(git -C "$multi_origin" rev-parse refs/heads/feature)"
+
+# A checkout can resolve a branch before it exposes either a changed worktree
+# inventory or HEAD.lock. Stalling that checkout in a smudge filter proves the
+# landing command never removes the local ref out from under it.
+checkout_repo=$(_tmpdir)
+checkout_origin=$(_tmpdir)
+checkout_bin=$(_tmpdir)
+checkout_log=$(_tmpdir)/gh.log
+checkout_worktree=$(_tmpdir)
+checkout_state=$(_tmpdir)
+_init_repo "$checkout_repo" "$checkout_origin"
+git -C "$checkout_repo" switch --quiet feature
+printf 'feature.txt filter=stall\n' >"$checkout_repo/.gitattributes"
+git -C "$checkout_repo" add .gitattributes
+git -C "$checkout_repo" commit -q -m "configure checkout filter"
+git -C "$checkout_repo" push --quiet origin feature
+git -C "$checkout_repo" switch --quiet -c runner main
+git -C "$checkout_repo" worktree add --quiet -b observer \
+  "$checkout_worktree" main
+cat >"$checkout_state/smudge" <<'EOF'
+#!/usr/bin/env bash
+set -e
+buffer=$(mktemp)
+cat >"$buffer"
+: >"$STALL_STARTED"
+while [[ ! -e "$STALL_RELEASE" ]]; do sleep 0.01; done
+cat "$buffer"
+rm -f -- "$buffer"
+EOF
+chmod +x "$checkout_state/smudge"
+# Git runs filter commands through the shell, so quote the path (TMPDIR may
+# contain spaces).
+git -C "$checkout_repo" config filter.stall.smudge \
+  "$(printf %q "$checkout_state/smudge")"
+git -C "$checkout_repo" config filter.stall.clean cat
+git -C "$checkout_repo" config filter.stall.required true
+(
+  set +e
+  STALL_STARTED="$checkout_state/started" \
+    STALL_RELEASE="$checkout_state/release" \
+    git -C "$checkout_worktree" switch feature \
+    >"$checkout_state/switch.out" 2>&1
+  printf '%s\n' "$?" >"$checkout_state/switch.rc"
+) &
+checkout_pid=$!
+checkout_wait=0
+while ((checkout_wait < 500)); do
+  [[ -e "$checkout_state/started" ]] && break
+  sleep 0.01
+  checkout_wait=$((checkout_wait + 1))
+done
+if [[ ! -e "$checkout_state/started" ]]; then
+  _fail "in-flight checkout reaches deterministic stall"
+  : >"$checkout_state/release"
+else
+  _pass "in-flight checkout reaches deterministic stall"
+fi
+_write_gh_stub "$checkout_bin"
+checkout_output=$(GH_LOG="$checkout_log" PATH="$checkout_bin:$PATH" \
+  _pr_land "$checkout_repo" 4 2>&1)
+: >"$checkout_state/release"
+wait "$checkout_pid"
+_assert_eq "in-flight checkout completes" "0" "$(cat "$checkout_state/switch.rc")"
+_assert_eq "in-flight checkout retains a resolvable HEAD" \
+  "$(git -C "$checkout_repo" rev-parse refs/heads/feature)" \
+  "$(git -C "$checkout_worktree" rev-parse HEAD)"
+_assert_contains "in-flight checkout keeps the landed branch" \
+  "skipping feature; a checkout may be in progress (lock $(cd -P -- "$checkout_repo/.git" && pwd -P)/worktrees/" \
+  "$checkout_output"
+
+repo_keep=$(_tmpdir)
+remote_keep=$(_tmpdir)
+log_keep=$(_tmpdir)/gh.log
+_init_repo "$repo_keep" "$remote_keep"
+keep_head_oid=$(git -C "$repo_keep" rev-parse refs/remotes/origin/feature)
+result=$(GH_LOG="$log_keep" PATH="$bin_dir:$PATH" _pr_land "$repo_keep" 4 --method merge --keep-branch 2>&1)
+_assert_contains "supports merge method" "merging PR #4 with merge" "$result"
+_assert_eq "keep branch omits delete flag" \
+  "pr merge 4 --merge --match-head-commit $keep_head_oid --repo github.test/example/repo" \
+  "$(cat "$log_keep")"
+if git -C "$repo_keep" show-ref --verify --quiet refs/heads/feature; then
+  _pass "keep branch preserves local branch"
+else
+  _fail "keep branch preserves local branch"
+fi
+
+# Worktree inventory is a safety boundary for landing. Descriptor exhaustion,
+# producer failure, and an unterminated NUL record must all fail without
+# clobbering descriptors owned by the caller.
+fd_open_rc=0
+PATH="$GT_TEST_SYSTEM_PATH" bash -c '
+  . "'"$ROOT"'/lib/git-tools-base.sh"
+  eval() { return 88; }
+  (exit 0) &
+  _gt_materialize_worktree_list
+' >/dev/null 2>&1 || fd_open_rc=$?
+_assert_eq "failed worktree descriptor open fails inventory" "1" "$fd_open_rc"
+
+fd_preserve_rc=0
+(cd "$repo" && PATH="$GT_TEST_SYSTEM_PATH" ROOT="$ROOT" bash -c '
+  . "$ROOT/lib/git-tools-base.sh"
+  exec 9</dev/null
+  count=0
+  while ((count < 50)); do
+    _gt_materialize_worktree_list || exit 91
+    count=$((count + 1))
+  done
+  true <&9
+') || fd_preserve_rc=$?
+_assert_eq "repeated worktree inventories preserve caller descriptors" \
+  "0" "$fd_preserve_rc"
+
+nonwaitable_process_rc=0
+(cd "$repo" && PATH="$GT_TEST_SYSTEM_PATH" ROOT="$ROOT" bash -c '
+  . "$ROOT/lib/git-tools-base.sh"
+  wait() { return 127; }
+  _gt_materialize_worktree_list || exit 91
+  ((${#_GT_WORKTREE_FIELDS[@]} > 0)) || exit 92
+') >/dev/null 2>&1 || nonwaitable_process_rc=$?
+_assert_eq "worktree inventory does not require a waitable process substitution" \
+  "0" "$nonwaitable_process_rc"
+
+fd_exhaust_rc=0
+(cd "$repo" && PATH="$GT_TEST_SYSTEM_PATH" ROOT="$ROOT" bash -c '
+  . "$ROOT/lib/git-tools-base.sh"
+  for fd in 3 4 5 6 7 8 9; do eval "exec $fd</dev/null"; done
+  ! _gt_materialize_worktree_list || exit 91
+  for fd in 3 4 5 6 7 8 9; do eval "true <&$fd" || exit 92; done
+') || fd_exhaust_rc=$?
+_assert_eq "worktree inventory exhaustion preserves caller descriptors" \
+  "0" "$fd_exhaust_rc"
+
+inventory_bin=$(_tmpdir)
+cat >"$inventory_bin/git" <<'EOF'
+#!/usr/bin/env bash
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
+case "${GT_INVENTORY_CASE:-}" in
+  partial)
+    printf 'worktree /partial\0'
+    exit 88
+    ;;
+  spoofed-completion)
+    printf '\036git-tools-worktree-list-complete\0'
+    exit 88
+    ;;
+  leaked-completion)
+    printf '%s\0' "${_gt_worktree_completion:-missing}"
+    exit 88
+    ;;
+  unterminated)
+    printf 'worktree /unterminated'
+    exit 0
+    ;;
+esac
+exec "$real" "$@"
+EOF
+chmod +x "$inventory_bin/git"
+for inventory_case in partial spoofed-completion leaked-completion unterminated; do
+  inventory_rc=0
+  (cd "$repo" && GT_INVENTORY_CASE="$inventory_case" \
+    PATH="$inventory_bin:$GT_TEST_SYSTEM_PATH" ROOT="$ROOT" bash -c '
+      export _gt_worktree_completion=caller-value
+      . "$ROOT/lib/git-tools-base.sh"
+      _gt_materialize_worktree_list
+    ') >/dev/null 2>&1 || inventory_rc=$?
+  _assert_eq "$inventory_case worktree inventory fails closed" "1" "$inventory_rc"
+done
+
+failing_od_bin=$(_tmpdir)
+cat >"$failing_od_bin/od" <<'EOF'
+#!/usr/bin/env bash
+printf '00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff\n'
+exit 88
+EOF
+chmod +x "$failing_od_bin/od"
+failing_od_rc=0
+(cd "$repo" && PATH="$failing_od_bin:$GT_TEST_SYSTEM_PATH" ROOT="$ROOT" bash -c '
+  . "$ROOT/lib/git-tools-base.sh"
+  _gt_materialize_worktree_list
+') >/dev/null 2>&1 || failing_od_rc=$?
+_assert_eq "failed nonce generation fails worktree inventory" "1" "$failing_od_rc"
+
+# A PR that is not ready exits 1; a usage error exits 2.
+rc=0
+result=$(GH_PR_CASE=pending GH_LOG="$log" PATH="$bin_dir:$PATH" _pr_land "$repo" 4 2>&1) || rc=$?
+_assert_contains "refuses pending checks" "checks are pending" "$result"
+_assert_eq "pending checks exit 1" "1" "$rc"
+
+rc=0
+result=$(GH_PR_CASE=pending GH_LOG="$log" PATH="$bin_dir:$PATH" _pr_land "$repo" 4 --dry-run 2>&1) || rc=$?
+_assert_contains "dry run still refuses unready PRs" "checks are pending" "$result"
+_assert_eq "a dry run refusing an unready PR exits 1" "1" "$rc"
+
+rc=0
+result=$(GH_PR_CASE=dirty GH_LOG="$log" PATH="$bin_dir:$PATH" _pr_land "$repo" 4 2>&1) || rc=$?
+_assert_contains "refuses dirty merge state" "merge state is DIRTY" "$result"
+_assert_eq "a dirty merge state exits 1" "1" "$rc"
+
+# BEHIND: refused, with the commands that bring the pull request up to date.
+behind_log=$(_tmpdir)/gh.log
+rc=0
+result=$(GH_PR_CASE=behind GH_LOG="$behind_log" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo" 4 2>&1) || rc=$?
+_assert_eq "a pull request behind its base exits 1" "1" "$rc"
+_assert_contains "behind: names the update command" \
+  "next: gh pr update-branch 4 -R github.test/example/repo" "$result"
+_assert_contains "behind: names the watch to green" \
+  "next: git pr-watch --wait 4" "$result"
+_assert_contains "behind: says why it refused" "is behind its base" "$result"
+_assert_eq "behind: no merge runs" "" "$(cat "$behind_log" 2>/dev/null)"
+
+# A stack landing restacks its own pull requests: no update-branch advice.
+rc=0
+result=$(GH_PR_CASE=behind GH_LOG="$behind_log" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo" 4 --expect-topology \
+  "$(printf '4\tfeature\t%s\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/4' \
+    "$(git -C "$repo" rev-parse refs/remotes/origin/feature)")" 2>&1) || rc=$?
+_assert_eq "behind in a stack landing exits 1" "1" "$rc"
+_assert_contains "behind in a stack landing: plain refusal" \
+  "merge state is BEHIND" "$result"
+_assert_not_contains "behind in a stack landing: no update advice" \
+  "update-branch" "$result"
+
+# UNKNOWN right after the base moved: read again until it settles.
+repo_unknown=$(_tmpdir)
+remote_unknown=$(_tmpdir)
+log_unknown=$(_tmpdir)/gh.log
+state_unknown=$(_tmpdir)/state
+_init_repo "$repo_unknown" "$remote_unknown"
+rc=0
+result=$(GH_PR_CASE=unknown-settles GH_STATE="$state_unknown" \
+  GH_LOG="$log_unknown" GIT_TOOLS_TEST_PR_LAND_MERGE_STATE_PAUSE=0 \
+  PATH="$bin_dir:$PATH" _pr_land "$repo_unknown" 4 2>&1) || rc=$?
+_assert_eq "unknown merge state that settles: lands" "0" "$rc"
+_assert_contains "unknown merge state that settles: landed" \
+  "landed PR #4" "$result"
+
+repo_unknown_stays=$(_tmpdir)
+remote_unknown_stays=$(_tmpdir)
+log_unknown_stays=$(_tmpdir)/gh.log
+state_unknown_stays=$(_tmpdir)/state
+_init_repo "$repo_unknown_stays" "$remote_unknown_stays"
+rc=0
+result=$(GH_PR_CASE=unknown-stays GH_STATE="$state_unknown_stays" \
+  GH_LOG="$log_unknown_stays" GIT_TOOLS_TEST_PR_LAND_MERGE_STATE_PAUSE=0 \
+  PATH="$bin_dir:$PATH" _pr_land "$repo_unknown_stays" 4 2>&1) || rc=$?
+_assert_eq "unknown merge state that never settles exits 1" "1" "$rc"
+_assert_contains "unknown merge state that never settles: says so" \
+  "merge state is UNKNOWN" "$result"
+# Seven merge-state reads, then the topology recheck before judging.
+_assert_eq "unknown merge state: bounded reads" "8" \
+  "$(wc -l <"$state_unknown_stays.reads" | tr -d ' ')"
+_assert_eq "unknown merge state that never settles: no merge runs" "" \
+  "$(cat "$log_unknown_stays" 2>/dev/null)"
+
+# A merged pull request also reads UNKNOWN: refused at once, with the
+# default pause, without waiting for its merge state.
+state_merged_unknown=$(_tmpdir)/state
+rc=0
+result=$(GH_PR_CASE=merged-unknown GH_STATE="$state_merged_unknown" \
+  GH_LOG="$behind_log" PATH="$bin_dir:$PATH" _pr_land "$repo" 4 2>&1) || rc=$?
+_assert_eq "merged pull request reading UNKNOWN exits 1" "1" "$rc"
+_assert_contains "merged pull request reading UNKNOWN: not open" \
+  "is not open" "$result"
+_assert_eq "merged pull request reading UNKNOWN: no extra reads" "2" \
+  "$(wc -l <"$state_merged_unknown.reads" | tr -d ' ')"
+
+rc=0
+result=$(GH_LOG="$log" PATH="$bin_dir:$PATH" _pr_land "$repo" 4 --method bad 2>&1) || rc=$?
+_assert_contains "validates merge method" "merge method must be squash, merge, or rebase" "$result"
+_assert_eq "a bad merge method is a usage error" "2" "$rc"
+
+# A target before `--` and another after it is two targets, never the
+# second one silently.
+rc=0
+result=$(GH_LOG="$log" PATH="$bin_dir:$PATH" _pr_land "$repo" 4 -- 5 2>&1) || rc=$?
+_assert_eq "a target on both sides of -- is a usage error" "2" "$rc"
+_assert_contains "a target on both sides of -- is diagnosed" \
+  "expected exactly one target" "$result"
+
+gt_test_part_finish "$_failures"

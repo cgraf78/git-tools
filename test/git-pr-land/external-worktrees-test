@@ -1,0 +1,856 @@
+#!/usr/bin/env bash
+# Work trees kept outside the repository, races, topology, and repositories
+# without CI.
+# shellcheck disable=SC2154 # common.sh sets the shared variables.
+
+set -uo pipefail
+
+# shellcheck source=test/git-pr-land/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
+
+# The owner's dotfiles layout: a non-bare Git directory whose `core.worktree`
+# is another directory, with linked worktrees elsewhere.
+# Sets df_gitdir, df_home, df_linked, and df_old.
+_dotfiles_fixture() {
+  local remote
+
+  df_home=$(_tmpdir)
+  remote=$(_tmpdir)
+  df_gitdir="$(_tmpdir)/dotfiles"
+  df_linked="$(_tmpdir)/linked"
+  _init_repo "$df_home" "$remote"
+  mv "$df_home/.git" "$df_gitdir"
+  git --git-dir="$df_gitdir" config core.worktree "$df_home"
+  git --git-dir="$df_gitdir" switch --quiet main
+  git --git-dir="$df_gitdir" worktree add --quiet "$df_linked" feature
+  df_old=$(git --git-dir="$df_gitdir" rev-parse refs/heads/main)
+  _advance_remote_main "$remote" >/dev/null
+}
+
+# From a linked worktree the external main checkout is never merged into.
+_dotfiles_fixture
+df_log=$(_tmpdir)/gh.log
+df_home_head=$(git --git-dir="$df_gitdir" rev-parse HEAD)
+df_rc=0
+result=$(GH_LOG="$df_log" GH_PR_HEAD_OID="$(git --git-dir="$df_gitdir" \
+  rev-parse refs/remotes/origin/feature)" PATH="$bin_dir:$PATH" \
+  _pr_land "$df_linked" 4 2>&1) || df_rc=$?
+_assert_eq "linked landing beside an external main checkout succeeds" \
+  0 "$df_rc"
+_assert_contains "external main checkout is left to its own tooling" \
+  "not updating main in $df_home; update that checkout with its own tooling" \
+  "$result"
+_assert_eq "external main checkout base ref is not moved" "$df_old" \
+  "$(git --git-dir="$df_gitdir" rev-parse refs/heads/main)"
+_assert_eq "external main checkout HEAD is not moved" "$df_home_head" \
+  "$(git --git-dir="$df_gitdir" rev-parse HEAD)"
+_assert_eq "external main checkout stays clean" "" \
+  "$(git --git-dir="$df_gitdir" status --porcelain)"
+_assert_eq "external main checkout leaves the linked worktree on its branch" \
+  feature "$(git -C "$df_linked" branch --show-current)"
+
+# Print every file under a directory with its checksum.
+_tree_fingerprint() {
+  find "$1" -type f -exec cksum {} + | LC_ALL=C sort
+}
+
+# Print the branch and commit a Git directory's HEAD names.
+_head_state() {
+  printf '%s %s\n' "$(git --git-dir="$1" symbolic-ref HEAD)" \
+    "$(git --git-dir="$1" rev-parse HEAD)"
+}
+
+# Landing from the external main checkout itself refuses before merging: it
+# would merge into or switch a checkout its own tooling owns, and a Git
+# launcher can route any directory into it. This holds on the base, on another
+# branch, and in a dry run.
+_external_land() {
+  local log="$1"
+  shift
+  (cd "$df_home" && GIT_DIR="$df_gitdir" GH_LOG="$log" \
+    GH_TEST_REPO="$df_home" GH_PR_HEAD_OID="$(git --git-dir="$df_gitdir" \
+      rev-parse refs/remotes/origin/feature)" PATH="$bin_dir:$PATH" \
+    "$ROOT/bin/git-pr-land" 4 "$@")
+}
+
+for df_case in base branch dry-run; do
+  _dotfiles_fixture
+  df_args=()
+  case "$df_case" in
+    branch)
+      git --git-dir="$df_gitdir" worktree remove --force "$df_linked"
+      git --git-dir="$df_gitdir" switch --quiet feature
+      ;;
+    dry-run) df_args=(--dry-run) ;;
+  esac
+  df_log=$(_tmpdir)/gh.log
+  df_head=$(_head_state "$df_gitdir")
+  df_files=$(_tree_fingerprint "$df_home")
+  df_rc=0
+  result=$(_external_land "$df_log" ${df_args[@]+"${df_args[@]}"} 2>&1) ||
+    df_rc=$?
+  _assert_eq "external main checkout ($df_case) refuses to land" 1 "$df_rc"
+  if [[ "$df_case" == dry-run ]]; then
+    _assert_contains "external main checkout ($df_case) reports the refusal" \
+      "would refuse to land from $df_home" "$result"
+  else
+    _assert_contains "external main checkout ($df_case) explains the refusal" \
+      "refusing to land from $df_home: Git reaches this checkout only" \
+      "$result"
+  fi
+  _assert_contains "external main checkout ($df_case) names the alternative" \
+    "land from a linked worktree" "$result"
+  if [[ -s "$df_log" ]]; then
+    _fail "external main checkout ($df_case) refuses before merging"
+  else
+    _pass "external main checkout ($df_case) refuses before merging"
+  fi
+  _assert_eq "external main checkout ($df_case) keeps its base ref" "$df_old" \
+    "$(git --git-dir="$df_gitdir" rev-parse refs/heads/main)"
+  _assert_eq "external main checkout ($df_case) keeps its HEAD" \
+    "$df_head" "$(_head_state "$df_gitdir")"
+  _assert_eq "external main checkout ($df_case) keeps its files" "$df_files" \
+    "$(_tree_fingerprint "$df_home")"
+  _assert_eq "external main checkout ($df_case) stays clean" "" \
+    "$(git --git-dir="$df_gitdir" status --porcelain)"
+done
+
+# An external main checkout is never touched, so a local base that cannot
+# fast-forward there does not block landing from a linked worktree.
+_dotfiles_fixture
+df_log=$(_tmpdir)/gh.log
+printf '%s\n' local >"$df_home/local.txt"
+git --git-dir="$df_gitdir" -C "$df_home" add local.txt
+git --git-dir="$df_gitdir" -C "$df_home" commit --quiet -m "local-only base work"
+df_local=$(git --git-dir="$df_gitdir" rev-parse refs/heads/main)
+df_rc=0
+result=$(GH_LOG="$df_log" GH_PR_HEAD_OID="$(git --git-dir="$df_gitdir" \
+  rev-parse refs/remotes/origin/feature)" PATH="$bin_dir:$PATH" \
+  _pr_land "$df_linked" 4 2>&1) || df_rc=$?
+_assert_eq "external main checkout with a divergent base still lands" \
+  0 "$df_rc"
+_assert_eq "external main checkout keeps its divergent base" "$df_local" \
+  "$(git --git-dir="$df_gitdir" rev-parse refs/heads/main)"
+
+# Run by name, a command's `git` can be a dotfiles launcher that routes any
+# directory under $HOME, and `git -C $HOME`, into the dotfiles repository even
+# after GIT_DIR is cleared. Landing from there must still refuse.
+launcher_bin=$(_tmpdir)
+cat >"$launcher_bin/git" <<'SHIM'
+#!/usr/bin/env bash
+# Route like a dotfiles Git launcher: a command aimed at SHIM_HOME or a plain
+# directory below it (by cwd or -C) runs against SHIM_GITDIR with SHIM_HOME as
+# its work tree, even when the caller cleared GIT_DIR.
+dir=$PWD
+args=("$@")
+i=0
+while ((i < ${#args[@]})); do
+  case "${args[i]}" in
+    -C)
+      dir=${args[i + 1]}
+      break
+      ;;
+    -c) i=$((i + 2)) ;;
+    -*) i=$((i + 1)) ;;
+    *) break ;;
+  esac
+done
+case "$dir" in
+  "$SHIM_HOME" | "$SHIM_HOME"/Downloads)
+    exec env GIT_DIR="$SHIM_GITDIR" GIT_WORK_TREE="$SHIM_HOME" \
+      "$SHIM_REAL_GIT" "$@"
+    ;;
+esac
+exec "$SHIM_REAL_GIT" "$@"
+SHIM
+chmod +x "$launcher_bin/git"
+_dotfiles_fixture
+mkdir "$df_home/Downloads"
+df_log=$(_tmpdir)/gh.log
+df_head=$(_head_state "$df_gitdir")
+df_files=$(_tree_fingerprint "$df_home")
+df_rc=0
+result=$(cd "$df_home/Downloads" && SHIM_HOME="$df_home" \
+  SHIM_GITDIR="$df_gitdir" SHIM_REAL_GIT="$bin_dir/git" GH_LOG="$df_log" \
+  GH_TEST_REPO="$df_home" GH_PR_HEAD_OID="$(git --git-dir="$df_gitdir" \
+    rev-parse refs/remotes/origin/feature)" \
+  PATH="$launcher_bin:$bin_dir:$PATH" "$ROOT/bin/git-pr-land" 4 2>&1) ||
+  df_rc=$?
+_assert_eq "launcher-routed external checkout refuses to land" 1 "$df_rc"
+_assert_contains "launcher-routed external checkout explains the refusal" \
+  "refusing to land from $df_home" "$result"
+if [[ -s "$df_log" ]]; then
+  _fail "launcher-routed external checkout refuses before merging"
+else
+  _pass "launcher-routed external checkout refuses before merging"
+fi
+_assert_eq "launcher-routed external checkout keeps its HEAD" "$df_head" \
+  "$(_head_state "$df_gitdir")"
+_assert_eq "launcher-routed external checkout keeps its files" "$df_files" \
+  "$(_tree_fingerprint "$df_home")"
+
+# A bare repository driven by GIT_DIR and GIT_WORK_TREE, the classic dotfiles
+# setup, is the same kind of checkout: landing from its work tree refuses
+# before merging even though the base lives in a linked worktree.
+_bare_work_tree_fixture() {
+  local remote
+
+  bw_work=$(_tmpdir)
+  remote=$(_tmpdir)
+  bw_gitdir="$(_tmpdir)/cfg.git"
+  bw_base="$(_tmpdir)/base"
+  _init_repo "$bw_work" "$remote"
+  mv "$bw_work/.git" "$bw_gitdir"
+  git --git-dir="$bw_gitdir" config core.bare true
+  git --git-dir="$bw_gitdir" worktree add --quiet "$bw_base" main
+  bw_old=$(git -C "$bw_base" rev-parse HEAD)
+  _advance_remote_main "$remote" >/dev/null
+}
+
+_bare_work_tree_fixture
+bw_log=$(_tmpdir)/gh.log
+bw_rc=0
+result=$(cd "$bw_work" && GIT_DIR="$bw_gitdir" GIT_WORK_TREE="$bw_work" \
+  GH_LOG="$bw_log" GH_PR_HEAD_OID="$(git --git-dir="$bw_gitdir" \
+    rev-parse refs/remotes/origin/feature)" PATH="$bin_dir:$PATH" \
+  "$ROOT/bin/git-pr-land" 4 2>&1) || bw_rc=$?
+_assert_eq "explicit work tree landing refuses" 1 "$bw_rc"
+_assert_contains "explicit work tree landing explains the refusal" \
+  "refusing to land from $bw_work" "$result"
+if [[ -s "$bw_log" ]]; then
+  _fail "explicit work tree landing refuses before merging"
+else
+  _pass "explicit work tree landing refuses before merging"
+fi
+_assert_eq "explicit work tree landing leaves the base worktree alone" \
+  "$bw_old" "$(git -C "$bw_base" rev-parse HEAD)"
+_assert_eq "explicit work tree landing keeps its own branch" \
+  refs/heads/feature "$(git --git-dir="$bw_gitdir" symbolic-ref HEAD)"
+
+# A dry run reports the refusal a real run makes in preflight when the local
+# base cannot fast-forward, instead of claiming the PR merged.
+dv_repo=$(_tmpdir)
+dv_remote=$(_tmpdir)
+dv_linked="$(_tmpdir)/linked"
+dv_log=$(_tmpdir)/gh.log
+_init_repo "$dv_repo" "$dv_remote"
+git -C "$dv_repo" switch --quiet main
+_commit_file "$dv_repo" local.txt local "local-only base work"
+git -C "$dv_repo" switch --quiet --detach
+git -C "$dv_repo" worktree add --quiet "$dv_linked" feature
+_advance_remote_main "$dv_remote" >/dev/null
+git -C "$dv_repo" fetch --quiet origin
+dv_local=$(git -C "$dv_repo" rev-parse refs/heads/main)
+dv_rc=0
+result=$(GH_LOG="$dv_log" PATH="$bin_dir:$PATH" \
+  _pr_land "$dv_linked" 4 --dry-run 2>&1) || dv_rc=$?
+_assert_eq "divergent base dry run refuses like the real run" 1 "$dv_rc"
+_assert_contains "divergent base dry run reports the refusal" \
+  "would refuse: local main cannot fast-forward to origin/main" "$result"
+_assert_not_contains "divergent base dry run plans no merge" \
+  "would run: gh pr merge" "$result"
+_assert_eq "divergent base dry run leaves the base alone" "$dv_local" \
+  "$(git -C "$dv_repo" rev-parse refs/heads/main)"
+
+# A local base ahead of the remote cannot take the landed commit by
+# fast-forward. The real run refuses that in preflight, and so does a dry run,
+# even when the base is checked out nowhere and only its ref would move.
+ah_repo=$(_tmpdir)
+ah_remote=$(_tmpdir)
+ah_linked="$(_tmpdir)/linked"
+ah_log=$(_tmpdir)/gh.log
+_init_repo "$ah_repo" "$ah_remote"
+git -C "$ah_repo" switch --quiet main
+_commit_file "$ah_repo" local.txt local "unpushed base work"
+git -C "$ah_repo" switch --quiet --detach
+git -C "$ah_repo" worktree add --quiet "$ah_linked" feature
+ah_local=$(git -C "$ah_repo" rev-parse refs/heads/main)
+for ah_mode in real dry; do
+  ah_args=()
+  ah_prefix=""
+  if [[ "$ah_mode" == dry ]]; then
+    ah_args=(--dry-run)
+    ah_prefix="would refuse: "
+  fi
+  ah_rc=0
+  result=$(GH_LOG="$ah_log" PATH="$bin_dir:$PATH" \
+    _pr_land "$ah_linked" 4 ${ah_args[@]+"${ah_args[@]}"} 2>&1) || ah_rc=$?
+  _assert_eq "ahead base: $ah_mode run refuses" 1 "$ah_rc"
+  _assert_contains "ahead base: $ah_mode run reports why" \
+    "${ah_prefix}local main cannot fast-forward to origin/main" "$result"
+  _assert_not_contains "ahead base: $ah_mode run does not claim a landing" \
+    "PR #4 (feature ->" "$result"
+done
+if [[ -s "$ah_log" ]]; then
+  _fail "ahead base: nothing is merged"
+else
+  _pass "ahead base: nothing is merged"
+fi
+_assert_eq "ahead base: the local base is left alone" "$ah_local" \
+  "$(git -C "$ah_repo" rev-parse refs/heads/main)"
+
+# From a linked worktree, a missing local base is created at the landed OID
+# with upstream config, even when stale config values were left behind.
+cb_repo=$(_tmpdir)
+cb_remote=$(_tmpdir)
+cb_linked="$(_tmpdir)/linked"
+cb_log=$(_tmpdir)/gh.log
+_init_repo "$cb_repo" "$cb_remote"
+git -C "$cb_repo" switch --quiet --detach
+git -C "$cb_repo" branch --quiet -D main
+git -C "$cb_repo" config --add branch.main.merge refs/heads/stale
+git -C "$cb_repo" worktree add --quiet "$cb_linked" feature
+cb_rc=0
+result=$(GH_LOG="$cb_log" PATH="$bin_dir:$PATH" _pr_land "$cb_linked" 4 2>&1) ||
+  cb_rc=$?
+_assert_eq "linked landing creates a missing base" 0 "$cb_rc"
+_assert_contains "linked landing reports creating the base" \
+  "created main at origin/main; no worktree has it checked out" "$result"
+_assert_eq "created base points at the landed remote OID" \
+  "$(git -C "$cb_remote" rev-parse refs/heads/main)" \
+  "$(git -C "$cb_repo" rev-parse refs/heads/main)"
+_assert_eq "created base replaces stale upstream config" \
+  "origin refs/heads/main" \
+  "$(git -C "$cb_repo" config --get-all branch.main.remote) $(git -C "$cb_repo" config --get-all branch.main.merge)"
+_assert_eq "creating the base keeps the linked worktree on its branch" feature \
+  "$(git -C "$cb_linked" branch --show-current)"
+
+# A bare repository with an index whose HEAD names the base is in use through
+# an external work tree, so a linked worktree leaves that base alone.
+bi_work=$(_tmpdir)
+bi_remote=$(_tmpdir)
+bi_gitdir="$(_tmpdir)/cfg.git"
+bi_linked="$(_tmpdir)/linked"
+bi_log=$(_tmpdir)/gh.log
+_init_repo "$bi_work" "$bi_remote"
+mv "$bi_work/.git" "$bi_gitdir"
+git --git-dir="$bi_gitdir" config core.bare true
+git --git-dir="$bi_gitdir" --work-tree="$bi_work" checkout --quiet -f main
+git --git-dir="$bi_gitdir" worktree add --quiet "$bi_linked" feature
+bi_old=$(git --git-dir="$bi_gitdir" rev-parse refs/heads/main)
+_advance_remote_main "$bi_remote" >/dev/null
+bi_rc=0
+result=$(GH_LOG="$bi_log" GH_PR_HEAD_OID="$(git --git-dir="$bi_gitdir" \
+  rev-parse refs/remotes/origin/feature)" PATH="$bin_dir:$PATH" \
+  _pr_land "$bi_linked" 4 2>&1) || bi_rc=$?
+_assert_eq "linked landing beside a bare external work tree succeeds" 0 "$bi_rc"
+_assert_contains "bare external work tree is reported with the index rule" \
+  "not updating main in $bi_gitdir; update that checkout with its own tooling (a bare repository with an index counts as checked out; remove $bi_gitdir/index if no work tree uses it)" \
+  "$result"
+_assert_eq "bare external work tree base is not moved" "$bi_old" \
+  "$(git --git-dir="$bi_gitdir" rev-parse refs/heads/main)"
+
+# A worktree whose directory is gone makes reservations uninspectable. Real and
+# dry runs refuse alike, with the same pruning advice cleanup gives.
+sw_repo=$(_tmpdir)
+sw_remote=$(_tmpdir)
+sw_linked="$(_tmpdir)/linked"
+sw_gone="$(_tmpdir)/gone"
+sw_log=$(_tmpdir)/gh.log
+_init_repo "$sw_repo" "$sw_remote"
+git -C "$sw_repo" switch --quiet --detach
+git -C "$sw_repo" worktree add --quiet --lock -b stale "$sw_gone"
+rm -rf "$sw_gone"
+git -C "$sw_repo" worktree add --quiet "$sw_linked" feature
+for sw_mode in real dry; do
+  sw_args=()
+  sw_prefix=""
+  if [[ "$sw_mode" == dry ]]; then
+    sw_args=(--dry-run)
+    sw_prefix="would refuse: "
+  fi
+  sw_rc=0
+  result=$(GH_LOG="$sw_log" PATH="$bin_dir:$PATH" \
+    _pr_land "$sw_linked" 4 ${sw_args[@]+"${sw_args[@]}"} 2>&1) || sw_rc=$?
+  _assert_eq "missing worktree: $sw_mode run refuses" 1 "$sw_rc"
+  _assert_contains "missing worktree: $sw_mode run gives pruning advice" \
+    "${sw_prefix}could not inspect worktrees (if worktree $sw_gone was deleted, run git worktree unlock $(printf %q "$sw_gone"), then git worktree prune)" \
+    "$result"
+done
+if [[ -s "$sw_log" ]]; then
+  _fail "missing worktree: nothing is merged"
+else
+  _pass "missing worktree: nothing is merged"
+fi
+
+# The guarded ref updates lose to a concurrent writer instead of overwriting
+# it: this Git wrapper moves refs/heads/main to RACE_OID just before the
+# command's own update-ref of it. The PR is merged by then, so the run reports
+# incomplete cleanup.
+race_bin=$(_tmpdir)
+cat >"$race_bin/git" <<'SHIM'
+#!/usr/bin/env bash
+real=$RACE_REAL_GIT
+if [[ " $* " == *" update-ref "*" refs/heads/main "* ]]; then
+  "$real" update-ref refs/heads/main "$RACE_OID"
+fi
+exec "$real" "$@"
+SHIM
+chmod +x "$race_bin/git"
+for race_case in fast-forward create; do
+  race_repo=$(_tmpdir)
+  race_remote=$(_tmpdir)
+  race_linked="$(_tmpdir)/linked"
+  race_log=$(_tmpdir)/gh.log
+  _init_repo "$race_repo" "$race_remote"
+  git -C "$race_repo" switch --quiet --detach
+  race_oid=$(git -C "$race_repo" commit-tree \
+    "$(git -C "$race_repo" rev-parse 'main^{tree}')" -p main -m race </dev/null)
+  [[ "$race_case" != create ]] || git -C "$race_repo" branch --quiet -D main
+  git -C "$race_repo" worktree add --quiet "$race_linked" feature
+  _advance_remote_main "$race_remote" >/dev/null
+  race_rc=0
+  result=$(RACE_REAL_GIT="$bin_dir/git" RACE_OID="$race_oid" \
+    GH_LOG="$race_log" PATH="$race_bin:$bin_dir:$PATH" \
+    _pr_land "$race_linked" 4 2>&1) || race_rc=$?
+  _assert_eq "racing base $race_case: run fails" 1 "$race_rc"
+  _assert_contains "racing base $race_case: reports incomplete cleanup" \
+    "PR #4 merged; cleanup incomplete: could not fast-forward main from origin" \
+    "$result"
+  _assert_eq "racing base $race_case: keeps the concurrent value" \
+    "$race_oid" "$(git -C "$race_repo" rev-parse refs/heads/main)"
+done
+
+# A base that diverges between preflight and the post-merge sync is never moved
+# non-fast-forward.
+dm_repo=$(_tmpdir)
+dm_remote=$(_tmpdir)
+dm_linked="$(_tmpdir)/linked"
+dm_log=$(_tmpdir)/gh.log
+dm_advanced=$(_tmpdir)/advanced
+_init_repo "$dm_repo" "$dm_remote"
+git -C "$dm_repo" switch --quiet --detach
+git -C "$dm_repo" worktree add --quiet "$dm_linked" feature
+_advance_remote_main "$dm_remote" >/dev/null
+dm_rc=0
+result=$(GH_PR_CASE=diverge-base-after-merge GH_ADVANCED_OID="$dm_advanced" \
+  GH_LOG="$dm_log" PATH="$bin_dir:$PATH" _pr_land "$dm_linked" 4 2>&1) ||
+  dm_rc=$?
+_assert_eq "base diverging after the merge fails the run" 1 "$dm_rc"
+_assert_contains "base diverging after the merge reports incomplete cleanup" \
+  "PR #4 merged; cleanup incomplete: could not fast-forward main from origin" \
+  "$result"
+_assert_eq "base diverging after the merge keeps the concurrent commit" \
+  "$(cat "$dm_advanced")" "$(git -C "$dm_repo" rev-parse refs/heads/main)"
+
+# A remote PR head that no longer matches the PR's head OID refuses in real and
+# dry runs alike.
+mh_repo=$(_tmpdir)
+mh_remote=$(_tmpdir)
+mh_log=$(_tmpdir)/gh.log
+_init_repo "$mh_repo" "$mh_remote"
+mh_stale=$(git -C "$mh_repo" rev-parse main)
+for mh_mode in real dry; do
+  mh_args=()
+  mh_prefix=""
+  if [[ "$mh_mode" == dry ]]; then
+    mh_args=(--dry-run)
+    mh_prefix="would refuse: "
+  fi
+  mh_rc=0
+  result=$(GH_PR_HEAD_OID="$mh_stale" GH_LOG="$mh_log" PATH="$bin_dir:$PATH" \
+    _pr_land "$mh_repo" 4 ${mh_args[@]+"${mh_args[@]}"} 2>&1) || mh_rc=$?
+  _assert_eq "moved remote head: $mh_mode run refuses" 1 "$mh_rc"
+  _assert_contains "moved remote head: $mh_mode run reports why" \
+    "${mh_prefix}remote PR head origin/feature does not match PR #4 head OID" \
+    "$result"
+done
+if [[ -s "$mh_log" ]]; then
+  _fail "moved remote head: nothing is merged"
+else
+  _pass "moved remote head: nothing is merged"
+fi
+
+# A dry run inspects worktree status without refreshing and rewriting any
+# index, so it cannot collide with a concurrent commit on index.lock.
+ix_repo=$(_tmpdir)
+ix_remote=$(_tmpdir)
+ix_base="$(_tmpdir)/base"
+ix_log=$(_tmpdir)/gh.log
+_init_repo "$ix_repo" "$ix_remote"
+git -C "$ix_repo" worktree add --quiet "$ix_base" main
+touch -t 202001010000 "$ix_repo/feature.txt" "$ix_base/README.md"
+ix_before="$(cksum <"$ix_repo/.git/index") $(cksum <"$(git -C "$ix_base" rev-parse --git-path index)")"
+GH_LOG="$ix_log" PATH="$bin_dir:$PATH" _pr_land "$ix_repo" 4 --dry-run \
+  >/dev/null 2>&1
+_assert_eq "dry run leaves every index untouched" "$ix_before" \
+  "$(cksum <"$ix_repo/.git/index") $(cksum <"$(git -C "$ix_base" rev-parse --git-path index)")"
+
+# The tools run Git's own binary, never a `git` on PATH that could reroute
+# their commands. Here a PATH launcher reroutes every command into an ordinary
+# decoy repository, which would hide the dotfiles-style checkout the command is
+# run in and let the landing proceed. Started by name, the PATH `git` is asked
+# only for Git's exec path; started by Git, which exports GIT_EXEC_PATH, it is
+# not run at all.
+decoy_bin=$(_tmpdir)
+cat >"$decoy_bin/git" <<'SHIM'
+#!/usr/bin/env bash
+# A PATH launcher that reroutes every command into a decoy repository.
+printf '%s\n' "$*" >>"$DECOY_LOG"
+exec env GIT_DIR="$DECOY_GITDIR" "$DECOY_REAL_GIT" "$@"
+SHIM
+chmod +x "$decoy_bin/git"
+for decoy_case in by-name via-git; do
+  _dotfiles_fixture
+  decoy_other=$(_tmpdir)
+  _init_repo "$decoy_other" "$(_tmpdir)"
+  decoy_log="$(_tmpdir)/launcher.log"
+  decoy_gh_log=$(_tmpdir)/gh.log
+  : >"$decoy_log"
+  decoy_exec=""
+  [[ "$decoy_case" != via-git ]] ||
+    decoy_exec=$("$_hermetic_bin/git" --exec-path)
+  decoy_rc=0
+  result=$(cd "$df_home" && env -u GIT_TOOLS_TEST_PATH_GIT -u GIT_EXEC_PATH \
+    ${decoy_exec:+GIT_EXEC_PATH="$decoy_exec"} GIT_DIR="$df_gitdir" \
+    DECOY_LOG="$decoy_log" DECOY_GITDIR="$decoy_other/.git" \
+    DECOY_REAL_GIT="$_hermetic_bin/git" GH_LOG="$decoy_gh_log" \
+    GH_TEST_REPO="$df_home" GH_PR_HEAD_OID="$df_old" \
+    PATH="$decoy_bin:$bin_dir:$PATH" "$ROOT/bin/git-pr-land" 4 2>&1) ||
+    decoy_rc=$?
+  _assert_eq "PATH launcher ($decoy_case): landing still refuses" 1 "$decoy_rc"
+  _assert_contains "PATH launcher ($decoy_case): names the real checkout" \
+    "refusing to land from $df_home" "$result"
+  if [[ -s "$decoy_gh_log" ]]; then
+    _fail "PATH launcher ($decoy_case): nothing is merged"
+  else
+    _pass "PATH launcher ($decoy_case): nothing is merged"
+  fi
+  if [[ "$decoy_case" == via-git ]]; then
+    _assert_eq "PATH launcher ($decoy_case): is never run" "" "$(cat "$decoy_log")"
+  else
+    _assert_eq "PATH launcher ($decoy_case): is only asked for the exec path" \
+      "--exec-path" "$(cat "$decoy_log")"
+  fi
+done
+
+# Dry runs refuse for local changes, in the base worktree or the current one,
+# exactly where the real run refuses.
+for dl_case in base current; do
+  dl_repo=$(_tmpdir)
+  dl_remote=$(_tmpdir)
+  dl_base="$(_tmpdir)/base"
+  dl_log=$(_tmpdir)/gh.log
+  _init_repo "$dl_repo" "$dl_remote"
+  git -C "$dl_repo" worktree add --quiet "$dl_base" main
+  case "$dl_case" in
+    base)
+      printf '%s\n' "local edit" >"$dl_base/README.md"
+      dl_expected="base worktree must be clean: $(_canonical_path "$dl_base")"
+      ;;
+    current)
+      printf '%s\n' "local edit" >"$dl_repo/README.md"
+      dl_expected="worktree must be clean"
+      ;;
+  esac
+  for dl_mode in real dry; do
+    dl_args=()
+    dl_prefix=""
+    if [[ "$dl_mode" == dry ]]; then
+      dl_args=(--dry-run)
+      dl_prefix="would refuse: "
+    fi
+    dl_rc=0
+    result=$(GH_LOG="$dl_log" PATH="$bin_dir:$PATH" \
+      _pr_land "$dl_repo" 4 ${dl_args[@]+"${dl_args[@]}"} 2>&1) || dl_rc=$?
+    _assert_eq "$dl_case worktree changes: $dl_mode run refuses" 1 "$dl_rc"
+    _assert_contains "$dl_case worktree changes: $dl_mode run reports why" \
+      "$dl_prefix$dl_expected" "$result"
+  done
+  if [[ -s "$dl_log" ]]; then
+    _fail "$dl_case worktree changes: nothing is merged"
+  else
+    _pass "$dl_case worktree changes: nothing is merged"
+  fi
+done
+
+# The base handed over by git pr-land-stack must match in a real run, and in a
+# dry run replaces the PR's current base, which the real run would have
+# retargeted by then.
+eb_repo=$(_tmpdir)
+eb_remote=$(_tmpdir)
+eb_log=$(_tmpdir)/gh.log
+_init_repo "$eb_repo" "$eb_remote"
+git -C "$eb_repo" push --quiet origin main:release
+eb_rc=0
+result=$(GH_LOG="$eb_log" PATH="$bin_dir:$PATH" \
+  _pr_land "$eb_repo" 4 --expect-base release 2>&1) || eb_rc=$?
+_assert_eq "mismatched expected base refuses" 1 "$eb_rc"
+_assert_contains "mismatched expected base is reported" \
+  "PR #4 base changed since stack discovery" "$result"
+if [[ -s "$eb_log" ]]; then
+  _fail "mismatched expected base merges nothing"
+else
+  _pass "mismatched expected base merges nothing"
+fi
+eb_rc=0
+result=$(GH_LOG="$eb_log" PATH="$bin_dir:$PATH" \
+  _pr_land "$eb_repo" 4 --dry-run --expect-base release 2>&1) || eb_rc=$?
+_assert_eq "dry run with an expected base succeeds" 0 "$eb_rc"
+_assert_contains "dry run syncs the expected base" \
+  "syncing release from origin" "$result"
+_assert_contains "dry run lands into the expected base" \
+  "would land PR #4 (feature -> release)" "$result"
+
+# A token that may not read the pull request's checks: they are judged
+# through the Actions API instead. The fake needs jq for gh's projections.
+if command -v jq >/dev/null 2>&1; then
+  # @brief Land PR #4 of a fresh repository under a GH_CHECKS_CASE.
+  # Sets actions_rc, actions_out, and actions_log (the merge log).
+  _land_actions() {
+    local case_repo case_remote
+
+    case_repo=$(_tmpdir)
+    case_remote=$(_tmpdir)
+    actions_log=$(_tmpdir)/gh.log
+    _init_repo "$case_repo" "$case_remote"
+    actions_rc=0
+    actions_out=$(GH_CHECKS_CASE="$1" GH_LOG="$actions_log" \
+      GIT_PR_WATCH_STATE=0 PATH="$bin_dir:$PATH" \
+      _pr_land "$case_repo" 4 2>&1) || actions_rc=$?
+  }
+
+  _land_actions actions-pass
+  _assert_eq "actions: passing checks land" 0 "$actions_rc"
+  _assert_contains "actions: the Actions API read is announced" \
+    "checks unreadable with this token; reading them through the Actions API" "$actions_out"
+  _assert_contains "actions: the pull request is merged" "pr merge 4 --squash" \
+    "$(cat "$actions_log" 2>/dev/null)"
+  _assert_not_contains "actions: pr-watch records the merge through the same fallback" \
+    "next:" "$actions_out"
+
+  _land_actions actions-fail
+  _assert_eq "actions: failing checks refuse" 1 "$actions_rc"
+  _assert_contains "actions: failing checks are reported" "PR #4 checks are fail" "$actions_out"
+  _assert_eq "actions: failing checks merge nothing" "" "$(cat "$actions_log" 2>/dev/null)"
+
+  _land_actions actions-forbidden
+  _assert_eq "actions: a refused Actions read refuses" 1 "$actions_rc"
+  _assert_contains "actions: a refused Actions read says why" \
+    "could not read checks through the Actions API (error: Resource not accessible by personal access token)" "$actions_out"
+  _assert_contains "actions: a refused Actions read cannot read checks" \
+    "could not read pull request checks" "$actions_out"
+  _assert_eq "actions: a refused Actions read merges nothing" "" "$(cat "$actions_log" 2>/dev/null)"
+
+  _land_actions actions-rate-limited
+  _assert_eq "actions: a rate-limited Actions read refuses" 1 "$actions_rc"
+  _assert_contains "actions: a rate-limited Actions read says why" \
+    "could not read checks through the Actions API (rate-limited)" "$actions_out"
+  _assert_eq "actions: a rate-limited Actions read merges nothing" "" "$(cat "$actions_log" 2>/dev/null)"
+
+  _land_actions checks-error
+  _assert_eq "actions: another checks failure still refuses" 1 "$actions_rc"
+  _assert_contains "actions: another checks failure keeps gh's message" \
+    "GraphQL: Something went wrong" "$actions_out"
+  _assert_not_contains "actions: another checks failure reads no Actions API" \
+    "Actions API" "$actions_out"
+
+  # gt_pr_checks_status itself, as every caller sees it.
+  # Args: GH_CHECKS_CASE [GH_ACTIONS_MSS]. Sets status_out and status_rc.
+  status_repo=$(_tmpdir)
+  status_remote=$(_tmpdir)
+  _init_repo "$status_repo" "$status_remote"
+  status_graphql=$(_tmpdir)/graphql.log
+  _checks_status() {
+    : >"$status_graphql"
+    status_rc=0
+    status_out=$(cd "$status_repo" && GH_CHECKS_CASE="$1" GH_ACTIONS_MSS="${2:-CLEAN}" \
+      GH_GRAPHQL_LOG="$status_graphql" \
+      GH_LOG=/dev/null GH_PR_HEAD_OID=$(git rev-parse refs/remotes/origin/feature) \
+      PATH="$bin_dir:$PATH" bash -c '
+        set -euo pipefail
+        . "$1/lib/git-tools-pr.sh"
+        gt_pr_checks_status https://github.test/example/repo/pull/4' _ "$ROOT" 2>/dev/null) ||
+      status_rc=$?
+  }
+  _checks_status actions-pass
+  _assert_eq "actions: checks status passes" "0 pass" "$status_rc $status_out"
+  _assert_eq "actions: the refusal's own fields are reused" "checks" \
+    "$(tr '\n' ' ' <"$status_graphql" | sed 's/ $//')"
+  GH_FORBIDDEN_BARE=1 _checks_status actions-pass
+  _assert_eq "actions: a refusal without the fields reads them again" \
+    "0 pass checks no-checks" "$status_rc $status_out $(tr '\n' ' ' <"$status_graphql" | sed 's/ $//')"
+  _checks_status actions-none
+  _assert_eq "actions: no runs and no statuses is none" "0 none" "$status_rc $status_out"
+  _checks_status actions-pass UNSTABLE
+  _assert_eq "actions: passing under UNSTABLE is pending" "0 pending" "$status_rc $status_out"
+  _checks_status actions-fail
+  _assert_eq "actions: checks status fails" "0 fail" "$status_rc $status_out"
+  _checks_status actions-forbidden
+  _assert_eq "actions: a refused Actions read is an error, never a state" "1 " "$status_rc $status_out"
+  _checks_status actions-rate-limited
+  _assert_eq "actions: a rate limit is an error, never a state" "1 " "$status_rc $status_out"
+
+  # A signal mid-read still removes the read's temporary directory. The
+  # caller runs in its own process group, which gets the signal as from a
+  # terminal.
+  status_tmp=$(_tmpdir)
+  hang_pid=$(_tmpdir)/hang.pid
+  (
+    set -m
+    cd "$status_repo" && TMPDIR="$status_tmp" GH_CHECKS_CASE=actions-hang \
+      GH_HANG_PID="$hang_pid" GH_LOG=/dev/null \
+      GH_PR_HEAD_OID=$(git rev-parse refs/remotes/origin/feature) \
+      PATH="$bin_dir:$PATH" bash -c '
+        . "$1/lib/git-tools-pr.sh"
+        gt_pr_checks_status https://github.test/example/repo/pull/4' _ "$ROOT" \
+      >/dev/null 2>&1 &
+    caller=$!
+    for _ in $(seq 1 100); do
+      [[ ! -s "$hang_pid" ]] || break
+      sleep 0.1
+    done
+    kill -TERM -- "-$caller" 2>/dev/null
+    wait "$caller" 2>/dev/null
+  )
+  for _ in $(seq 1 100); do
+    [[ -n "$(ls -A "$status_tmp")" ]] || break
+    sleep 0.1
+  done
+  _assert_eq "actions: the read was under way when the signal came" 1 \
+    "$([[ -s "$hang_pid" ]] && printf 1 || printf 0)"
+  _assert_eq "actions: a signal mid-read leaves no temporary directory" "" \
+    "$(ls -A "$status_tmp")"
+else
+  echo "ok - skipped: Actions API landing cases need jq"
+fi
+
+# Without jq, unreadable checks cannot be read through the Actions API: the
+# landing is refused, with a hint.
+nojq_path=""
+_old_ifs=$IFS
+IFS=:
+for _dir in $bin_dir:$PATH; do
+  if [[ -n "$_dir" && -x "$_dir/jq" ]]; then
+    _farm=$(_tmpdir)
+    find "$_dir" -mindepth 1 -maxdepth 1 ! -name jq \
+      -exec sh -c 'ln -s "$@" "$0" 2>/dev/null' "$_farm" {} + || true
+    _dir=$_farm
+  fi
+  nojq_path+=${nojq_path:+:}$_dir
+done
+IFS=$_old_ifs
+nojq_repo=$(_tmpdir)
+nojq_remote=$(_tmpdir)
+nojq_log=$(_tmpdir)/gh.log
+_init_repo "$nojq_repo" "$nojq_remote"
+nojq_rc=0
+nojq_out=$(GH_CHECKS_CASE=actions-pass GH_LOG="$nojq_log" PATH="$nojq_path" \
+  _pr_land "$nojq_repo" 4 2>&1) || nojq_rc=$?
+_assert_eq "no jq: unreadable checks refuse the landing" 1 "$nojq_rc"
+_assert_contains "no jq: the hint names jq" \
+  "checks unreadable with this token; install jq to read them through the Actions API" "$nojq_out"
+_assert_contains "no jq: the checks cannot be read" "could not read pull request checks" "$nojq_out"
+_assert_eq "no jq: nothing is merged" "" "$(cat "$nojq_log" 2>/dev/null)"
+
+# --- repositories without CI ---------------------------------------------------
+
+# Land a pull request that has no checks. Args: GH_CI_CASE. Sets noci_rc,
+# noci_out, noci_log (gh calls), and noci_ci (snapshot/probe calls).
+_land_noci() {
+  local case_repo case_remote
+
+  case_repo=$(_tmpdir)
+  case_remote=$(_tmpdir)
+  noci_log=$(_tmpdir)/gh.log
+  noci_ci=$(_tmpdir)/ci.log
+  _init_repo "$case_repo" "$case_remote"
+  noci_landed=$(git -C "$case_repo" rev-parse refs/remotes/origin/feature)
+  noci_rc=0
+  noci_out=$(GH_CI_CASE="$1" GH_LOG="$noci_log" GH_CI_LOG="$noci_ci" \
+    GIT_PR_WATCH_STATE=0 PATH="$bin_dir:$PATH" \
+    _pr_land "$case_repo" 4 2>&1) || noci_rc=$?
+}
+
+_land_noci absent
+_assert_eq "no-ci: a pull request in a repository without CI lands" 0 "$noci_rc"
+_assert_contains "no-ci: the landing says why" \
+  "PR #4 has no checks and its repository runs no CI" "$noci_out"
+_assert_contains "no-ci: the merge stays pinned to the judged head" \
+  "--match-head-commit $noci_landed" "$(cat "$noci_log" 2>/dev/null)"
+_assert_contains "no-ci: the probe asks about the head being landed" \
+  "h00=$noci_landed " "$(cat "$noci_ci")"
+
+_land_noci present
+_assert_eq "no-ci: workflows mean no checks still refuses" 1 "$noci_rc"
+_assert_contains "no-ci: the refusal names none" "PR #4 checks are none" "$noci_out"
+_assert_eq "no-ci: nothing is merged when workflows exist" "" \
+  "$(grep 'pr merge' "$noci_log" 2>/dev/null)"
+
+_land_noci other-head
+_assert_eq "no-ci: a probe of another commit refuses" 1 "$noci_rc"
+_assert_contains "no-ci: another commit's probe leaves none" "PR #4 checks are none" "$noci_out"
+
+_land_noci fail
+_assert_eq "no-ci: a failed probe refuses" 1 "$noci_rc"
+_assert_contains "no-ci: a failed probe leaves none" "PR #4 checks are none" "$noci_out"
+
+# gt_pr_checks_status itself. Args: GH_CI_CASE [head-oid]. Sets noci_status.
+noci_repo=$(_tmpdir)
+noci_remote=$(_tmpdir)
+_init_repo "$noci_repo" "$noci_remote"
+noci_head=$(git -C "$noci_repo" rev-parse refs/remotes/origin/feature)
+noci_status_log=$(_tmpdir)/ci.log
+_noci_status() {
+  : >"$noci_status_log"
+  noci_status=$(cd "$noci_repo" && GH_CI_CASE="$1" GH_CI_CHECKS="${3:-}" \
+    GH_CI_LOG="$noci_status_log" \
+    GH_LOG=/dev/null GH_PR_HEAD_OID="$noci_head" PATH="$bin_dir:$PATH" bash -c '
+      set -euo pipefail
+      . "$1/lib/git-tools-pr.sh"
+      gt_pr_checks_status https://github.test/example/repo/pull/4 "$2"' \
+    _ "$ROOT" "$2" 2>/dev/null) || noci_status="exit $?"
+}
+_noci_status absent "$noci_head"
+_assert_eq "no-ci status: no checks and no workflows is no-ci" no-ci "$noci_status"
+_noci_status absent "$noci_head" json
+_assert_eq "no-ci status: an empty checks list is no-ci too" no-ci "$noci_status"
+_noci_status absent ""
+_assert_eq "no-ci status: without a head it stays none" none "$noci_status"
+_assert_eq "no-ci status: without a head nothing is probed" "" "$(cat "$noci_status_log")"
+_noci_status absent 1111111111111111111111111111111111111111
+_assert_eq "no-ci status: another head than the pull request's stays none" none "$noci_status"
+_noci_status present "$noci_head"
+_assert_eq "no-ci status: workflows keep none" none "$noci_status"
+
+# gt_pr_no_ci and gt_pr_ci_vars directly: each guard on its own.
+_noci_rule() {
+  (
+    # shellcheck source=lib/git-tools-pr.sh
+    . "$ROOT/lib/git-tools-pr.sh" 2>/dev/null
+    # shellcheck source=lib/git-tools-pr-snapshot.sh
+    . "$ROOT/lib/git-tools-pr-snapshot.sh"
+    "$@" >/dev/null 2>&1 && printf yes || printf no
+  )
+}
+noci_oid=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+noci_record="pr p03 num=4 state=OPEN mergeable=MERGEABLE mss=CLEAN review=- head=$noci_oid judged=$noci_oid headmatch=yes cross=false am=false checks=none zero=- nchecks=0 ref=feature base=main"
+noci_line="ci p00 head=$noci_oid ci=absent"
+_assert_eq "no-ci rule: open, no checks, probe absent for the head" yes \
+  "$(_noci_rule gt_pr_no_ci "$noci_record" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: a merged pull request is not no-ci" no \
+  "$(_noci_rule gt_pr_no_ci "${noci_record/state=OPEN/state=MERGED}" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: checks for another commit are not proof" no \
+  "$(_noci_rule gt_pr_no_ci "${noci_record/headmatch=yes/headmatch=no}" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: a waiting workflow run is not proof" no \
+  "$(_noci_rule gt_pr_no_ci "${noci_record/zero=-/zero=pending}" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: pending checks are not none" no \
+  "$(_noci_rule gt_pr_no_ci "${noci_record/checks=none/checks=pending}" "$noci_line" "$noci_oid")"
+_assert_eq "no-ci rule: a probe that found workflows" no \
+  "$(_noci_rule gt_pr_no_ci "$noci_record" "${noci_line/absent/present}" "$noci_oid")"
+_assert_eq "no-ci rule: a probe without a line" no \
+  "$(_noci_rule gt_pr_no_ci "$noci_record" "" "$noci_oid")"
+_assert_eq "no-ci rule: an abbreviated head is refused" no \
+  "$(_noci_rule gt_pr_no_ci "$noci_record" "$noci_line" aaaaaaa)"
+_assert_eq "no-ci vars: a full OID and branch build" yes \
+  "$(_noci_rule gt_pr_ci_vars "$noci_oid" main)"
+_assert_eq "no-ci vars: an abbreviated OID is refused" no \
+  "$(_noci_rule gt_pr_ci_vars aaaaaaa main)"
+_assert_eq "no-ci vars: revision syntax in the base is refused" no \
+  "$(_noci_rule gt_pr_ci_vars "$noci_oid" 'main~1')"
+_assert_eq "no-ci vars: an invalid branch name is refused" no \
+  "$(_noci_rule gt_pr_ci_vars "$noci_oid" 'a..b')"
+_assert_eq "no-ci vars: an odd argument count is refused" no \
+  "$(_noci_rule gt_pr_ci_vars "$noci_oid")"
+
+gt_test_part_finish "$_failures"

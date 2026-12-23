@@ -1,0 +1,661 @@
+#!/usr/bin/env bash
+# Checks read through the Actions API, and repositories without CI.
+# shellcheck disable=SC2154 # common.sh sets the shared variables.
+
+set -uo pipefail
+
+# shellcheck source=test/git-pr-watch/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
+
+# These cases use a private state root, not the default one under HOME.
+_state_scenario
+
+# --- checks through the Actions API -----------------------------------------
+
+# Hand-written REST payloads with made-up values, shaped like GitHub's. Each
+# carries a field the projections drop, as real payloads carry many.
+
+# A workflow run. Args: id status conclusion check-suite-id [path] [event].
+_wrun() {
+  jq -cn --argjson id "$1" --arg status "$2" --arg conclusion "$3" \
+    --argjson suite "$4" --arg path "${5:-.github/workflows/test.yml}" \
+    --arg event "${6:-pull_request}" --arg head "$HEAD" '
+    {id: $id, name: "Test", event: $event, path: $path, status: $status,
+     conclusion: (if $conclusion == "" then null else $conclusion end),
+     check_suite_id: $suite, workflow_id: 7, run_attempt: 1, head_sha: $head,
+     display_title: "Made-up title"}'
+}
+
+# A job. Args: id name status conclusion [completed_at].
+_job() {
+  jq -cn --argjson id "$1" --arg name "$2" --arg status "$3" \
+    --arg conclusion "$4" --arg completed "${5:-}" '
+    {id: $id, run_id: 300, name: $name, status: $status,
+     conclusion: (if $conclusion == "" then null else $conclusion end),
+     completed_at: (if $completed == "" then null else $completed end),
+     steps: [{name: "Made-up step", number: 1}]}'
+}
+
+# A commit status. Args: id context state created_at.
+_cstatus() {
+  jq -cn --argjson id "$1" --arg context "$2" --arg state "$3" --arg created "$4" '
+    {id: $id, context: $context, state: $state, created_at: $created,
+     description: "Made-up description"}'
+}
+
+# Lists of runs, jobs, and statuses. The combined status's own `state` is
+# always "pending", as GitHub reports it for a commit with no statuses: the
+# command must never read it.
+_runs() {
+  printf '%s\n' "$@" | jq -cs 'map(select(. != null))
+    | {total_count: length, workflow_runs: .}'
+}
+_jobs() {
+  printf '%s\n' "$@" | jq -cs 'map(select(. != null)) | {total_count: length, jobs: .}'
+}
+_statuses() {
+  printf '%s\n' "$@" | jq -cs --arg head "$HEAD" 'map(select(. != null))
+    | {state: "pending", sha: $head, total_count: length, statuses: .}'
+}
+
+# Serve a REST payload by name (see the fake gh). Optional status and headers.
+_rest() {
+  local name="$1" body="$2" status="${3:-}"
+  shift 3 2>/dev/null || shift $#
+
+  mkdir -p "$FAKE_GH_DIR/rest"
+  printf '%s\n' "$body" >"$FAKE_GH_DIR/rest/$name.json"
+  [[ -z "$status" ]] || printf '%s\n' "$status" >"$FAKE_GH_DIR/rest/$name.status"
+  if (($# > 0)); then
+    printf '%s\n' "$@" >"$FAKE_GH_DIR/rest/$name.headers"
+  fi
+}
+
+# One passing job in a finished run, and no statuses.
+_rest_green() {
+  _rest "runs-$HEAD" "$(_runs "$(_wrun 300 completed success 1)")"
+  _rest jobs-300 "$(_jobs "$(_job 11 build completed success "$OLD")")"
+  _rest "status-$HEAD" "$(_statuses)"
+}
+
+# A pull request as the checks-free query returns it. Args: number [overrides].
+_bare_pr() {
+  _green_pr "$1" "${2:-}" | jq -c 'del(.commits)'
+}
+
+# Start a scenario where GitHub refuses the checks of one pull request, and
+# the checks-free query that follows returns it. Args: number [overrides].
+_actions_scenario() {
+  _scenario
+  _serve 1 "$(_checks_forbidden "$(_green_pr "$1" "${2:-}")")"
+  _serve 2 "$(_response "$(_bare_pr "$1" "${2:-}")")"
+}
+
+_rest_calls() {
+  [[ ! -f "$FAKE_GH_DIR/rest-log" ]] || tr '\n' ' ' <"$FAKE_GH_DIR/rest-log" | sed 's/ $//'
+}
+
+# Print PATH with every directory that holds jq replaced by a copy (of
+# symlinks) without it.
+_path_without_jq() {
+  local dir farm out="" IFS=:
+
+  for dir in $1; do
+    if [[ -n "$dir" && -x "$dir/jq" ]]; then
+      farm=$(_tmpdir)
+      find "$dir" -mindepth 1 -maxdepth 1 ! -name jq \
+        -exec sh -c 'ln -s "$@" "$0" 2>/dev/null' "$farm" {} + || true
+      dir=$farm
+    fi
+    out+=${out:+:}$dir
+  done
+  printf '%s\n' "$out"
+}
+
+_actions_scenario 12
+_rest_green
+_watch 12
+_assert_eq "checks read through the Actions API pass" 0 "$status"
+_assert_contains "Actions API green record" "pr=12 state=done reason=green head=aaaaaaaaaaaa" "$out"
+_assert_contains "the Actions API read is announced" \
+  "checks unreadable with this token (Resource not accessible by personal access token); reading checks through the Actions API" "$err"
+_assert_eq "runs, then jobs, then statuses are read" "runs-$HEAD jobs-300 status-$HEAD" "$(_rest_calls)"
+_assert_contains "REST reads are pinned to the checkout's repository and host" \
+  "api repos/example/repo/actions/runs?head_sha=$HEAD&per_page=100 -i --hostname github.test --jq" \
+  "$(cat "$FAKE_GH_DIR/log")"
+_assert_eq "the Actions API read adds no GraphQL query" 2 "$(_calls)"
+_assert_eq "REST reads run with color and debug output scrubbed" \
+  "" "$(grep '^api repos' "$FAKE_GH_DIR/env-all" | grep -v 'CLICOLOR_FORCE=unset GH_FORCE_TTY=unset GH_DEBUG=unset NO_COLOR=1')"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 completed failure 1)")"
+_rest jobs-300 "$(_jobs "$(_job 21 build completed failure "$OLD")" \
+  "$(_job 22 lint completed success "$OLD")")"
+_rest "status-$HEAD" "$(_statuses)"
+_watch 12
+_assert_eq "a failed job read through the Actions API needs action" 1 "$status"
+_assert_contains "Actions API failure record" "pr=12 state=action reason=failed" "$out"
+_assert_contains "Actions API failing job line" 'check pr=12 required=no job=21 name="build"' "$out"
+_assert_contains "Actions API failing job log command" \
+  "run: gh api --hostname github.test --allow-escape-sequences repos/example/repo/actions/jobs/21/logs | cat -v" "$out"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 in_progress "" 1)")"
+_rest jobs-300 "$(_jobs "$(_job 11 build in_progress "")")"
+_rest "status-$HEAD" "$(_statuses)"
+_watch 12
+_assert_eq "a running job read through the Actions API is pending" 8 "$status"
+_assert_contains "Actions API running record" "pr=12 state=pending reason=checks-running" "$out"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 queued "" 1)")"
+_rest jobs-300 "$(_jobs)"
+_rest "status-$HEAD" "$(_statuses)"
+_watch 12
+_assert_eq "a queued run with no jobs yet is pending" 8 "$status"
+_assert_contains "Actions API queued record" "pr=12 state=pending reason=checks-running" "$out"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs)"
+_rest "status-$HEAD" "$(_statuses "$(_cstatus 41 ci/external failure "$OLD")")"
+_watch 12
+_assert_eq "a failing commit status needs action" 1 "$status"
+_assert_contains "commit status failure line" 'check pr=12 required=no job=- name="ci/external"' "$out"
+_assert_eq "no runs means no jobs read" "runs-$HEAD status-$HEAD" "$(_rest_calls)"
+
+_actions_scenario 12
+_rest_green
+_rest "status-$HEAD" "$(_statuses "$(_cstatus 41 ci/external pending "$OLD")")"
+_watch 12
+_assert_eq "a passing job beside a pending status is pending" 8 "$status"
+_assert_not_contains "a pending status keeps it from green" "reason=green" "$out"
+
+_actions_scenario 12
+_rest_green
+_rest "status-$HEAD" "$(_statuses "$(_cstatus 41 ci/external failure "$OLD")")"
+_watch 12
+_assert_contains "a passing job beside a failing status fails" "pr=12 state=action reason=failed" "$out"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 completed failure 1)" "$(_wrun 301 completed success 2)")"
+_rest jobs-300 "$(_jobs "$(_job 21 build completed failure "$OLD")")"
+_rest jobs-301 "$(_jobs "$(_job 31 build completed success "$OLD")")"
+_rest "status-$HEAD" "$(_statuses)"
+_watch 12
+_assert_contains "a newer passing run of a workflow replaces an older failed one" \
+  "pr=12 state=done reason=green" "$out"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 completed action_required 1)")"
+_rest jobs-300 "$(_jobs)"
+_rest "status-$HEAD" "$(_statuses)"
+_watch 12
+_assert_contains "a run awaiting approval with no jobs stalls for approval" \
+  "pr=12 state=stall reason=approval-required" "$out"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 waiting "" 1)")"
+_rest jobs-300 "$(_jobs)"
+_rest "status-$HEAD" "$(_statuses)"
+_watch 12
+_assert_contains "a waiting run with no jobs is pending" "pr=12 state=pending reason=checks-running" "$out"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 completed success 1)" | jq -c '.total_count = 50')"
+_rest jobs-300 "$(_jobs "$(_job 11 build completed success "$OLD")")"
+_rest "status-$HEAD" "$(_statuses)"
+_watch 12
+_assert_contains "exactly 50 runs is not too many" "pr=12 state=done reason=green" "$out"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 completed success 1)")"
+_rest jobs-300 "$(_jobs "$(_job 11 build completed success "$OLD")" | jq -c '.total_count = 99')"
+_rest "status-$HEAD" "$(_statuses "$(_cstatus 41 ci/external success "$OLD")")"
+_watch 12
+_assert_contains "exactly 100 jobs and statuses is not too many" "pr=12 state=done reason=green" "$out"
+
+_actions_scenario 12 '{"mergeStateStatus":"BLOCKED","reviewDecision":"REVIEW_REQUIRED"}'
+_rest_green
+_watch 12
+_assert_eq "a pending review under Actions checks stalls" 8 "$status"
+_assert_contains "a pending review under Actions checks is not done" \
+  "pr=12 state=stall reason=checks-partial" "$out"
+_assert_contains "a pending review under Actions checks names the review" \
+  "action: pr=12 a review is required (review-required), so its merge state cannot show" "$out"
+_assert_not_contains "a pending review under Actions checks is never green" "state=done" "$out"
+
+_actions_scenario 12 '{"mergeStateStatus":"BEHIND"}'
+_rest_green
+_watch 12
+_assert_contains "BEHIND under Actions checks is not green" "pr=12 state=pending reason=checks-partial" "$out"
+
+_actions_scenario 12 '{"mergeStateStatus":"BEHIND"}'
+_rest_green
+_wait_watch 12
+_assert_contains "BEHIND under Actions checks names the cause" \
+  "action: pr=12 the pull request is behind its base, so its merge state cannot show" "$out"
+
+_actions_scenario 12 '{"mergeStateStatus":"DRAFT"}'
+_rest_green
+_wait_watch 12
+_assert_contains "DRAFT under Actions checks names the cause" \
+  "action: pr=12 the pull request is a draft, so its merge state cannot show" "$out"
+
+_actions_scenario 12 '{"mergeStateStatus":"BLOCKED","reviewDecision":"CHANGES_REQUESTED"}'
+_rest_green
+_watch 12
+_assert_contains "requested changes under Actions checks name the review" \
+  "action: pr=12 a reviewer requested changes (changes-requested), so its merge state cannot show" "$out"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 completed success 1)" | jq -c '.total_count = 51')"
+_rest "status-$HEAD" "$(_statuses)"
+_watch 12
+_assert_contains "more runs than one page judges too many" "pr=12 state=stall reason=too-many-checks" "$out"
+_assert_eq "too many runs reads no jobs" "runs-$HEAD status-$HEAD" "$(_rest_calls)"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs "$(_wrun 300 completed success 1)")"
+_rest jobs-300 "$(_jobs "$(_job 11 build completed success "$OLD")" | jq -c '.total_count = 101')"
+_rest "status-$HEAD" "$(_statuses)"
+_watch 12
+_assert_contains "more jobs than one page judges too many" "pr=12 state=stall reason=too-many-checks" "$out"
+
+_actions_scenario 12 '{"state":"MERGED"}'
+_watch 12
+_assert_contains "a merged pull request is judged without the Actions API" "pr=12 state=done reason=merged" "$out"
+_assert_eq "a merged pull request reads nothing through the Actions API" "" "$(_rest_calls)"
+
+# Two open pull requests with different heads in one chunk.
+_two_forbidden() {
+  _response "$(_green_pr 12)" "$(_green_pr 13 "{\"headRefOid\":\"$OTHER\"}")" |
+    jq -c '.errors = [range(2) | {type: "FORBIDDEN",
+      path: ["repository", "p0\(.)", "commits", "nodes", 0, "commit", "checkSuites", "nodes", 0],
+      message: "Resource not accessible by personal access token"}]'
+}
+
+_scenario
+_serve 1 "$(_two_forbidden)"
+_serve 2 "$(_response "$(_bare_pr 12)" "$(_bare_pr 13 "{\"headRefOid\":\"$OTHER\"}")")"
+_rest "runs-$HEAD" '{"message":"Resource not accessible by personal access token"}' 403
+_watch 12 13
+_assert_eq "a refused Actions read stalls" 8 "$status"
+_assert_contains "a refused Actions read stalls the first pull request" "pr=12 state=stall reason=checks-unreadable" "$out"
+_assert_contains "a refused Actions read stalls the rest" "pr=13 state=stall reason=checks-unreadable" "$out"
+_assert_eq "a refused Actions read is not tried again" "runs-$HEAD" "$(_rest_calls)"
+_assert_eq "a refused Actions read rereads the chunk without checks" 3 "$(_calls)"
+
+_actions_scenario 12
+_rest_green
+_rest jobs-300 '{"message":"Not Found","status":"404"}' 404
+_watch 12
+_assert_contains "a missing Actions resource makes checks unreadable" "pr=12 state=stall reason=checks-unreadable" "$out"
+_assert_contains "a missing Actions resource is reported" "checks unreadable through the Actions API too (Not Found)" "$err"
+
+_scenario
+_serve 1 "$(_two_forbidden)"
+_serve 2 "$(_response "$(_bare_pr 12)" "$(_bare_pr 13 "{\"headRefOid\":\"$OTHER\"}")")"
+_rest "runs-$HEAD" '{"message":"API rate limit exceeded"}' 403 \
+  "X-Ratelimit-Remaining: 0" "X-Ratelimit-Reset: 1792073710"
+_watch 12 13
+_assert_eq "a rate-limited Actions read exits 3" 3 "$status"
+_assert_contains "a rate-limited Actions read result" "result: 3 reason=rate-limited prs=12,13" "$out"
+_assert_eq "a rate limit stops the Actions reads" "runs-$HEAD" "$(_rest_calls)"
+_assert_not_contains "a rate limit does not make checks unreadable" "checks-unreadable" "$out"
+
+_scenario
+_serve 1 "$(_two_forbidden)"
+_serve 2 "$(_response "$(_bare_pr 12)" "$(_bare_pr 13 "{\"headRefOid\":\"$OTHER\"}")")"
+_rest_green
+_rest "runs-$OTHER" "$(_runs "$(_wrun 301 completed failure 2)")"
+_rest jobs-301 "$(_jobs "$(_job 31 build completed failure "$OLD")")"
+_rest "status-$OTHER" "$(_statuses)"
+_watch 12 13
+_assert_eq "two pull requests read through the Actions API: one needs action" 1 "$status"
+_assert_contains "the green one is done" "pr=12 state=done reason=green" "$out"
+_assert_contains "the failed one needs action" "pr=13 state=action reason=failed" "$out"
+_assert_contains "the failed one's job is listed" 'check pr=13 required=no job=31 name="build"' "$out"
+
+_scenario
+_serve 1 "$(_two_forbidden)"
+_serve 2 "$(_response "$(_bare_pr 12)" "$(_bare_pr 13 "{\"headRefOid\":\"$OTHER\"}")")"
+_rest_green
+_rest "runs-$OTHER" '{"message":"API rate limit exceeded"}' 403 \
+  "X-Ratelimit-Remaining: 0" "X-Ratelimit-Reset: 1792073710"
+_watch 12 13
+_assert_contains "a rate limit on the second read exits 3" "result: 3 reason=rate-limited prs=12,13" "$out"
+_assert_eq "the first pull request's reads come before the rate limit" \
+  "runs-$HEAD jobs-300 status-$HEAD runs-$OTHER" "$(_rest_calls)"
+
+_actions_scenario 12
+_rest_green
+_rest "status-$HEAD-1" "$(_statuses "$(_cstatus 41 ci/external pending "$OLD")")"
+_cache_tmp=$(_tmpdir)
+_clock=$(_tmpdir)/clock
+printf '1000\n' >"$_clock"
+out=$(GIT_TOOLS_TEST_PR_WATCH_CLOCK="$_clock" TMPDIR="$_cache_tmp" PATH="$bin_dir:$PATH" \
+  git -C "$repo" pr-watch --wait 12 2>/dev/null)
+status=$?
+_assert_eq "a waiting run sees the status pass" 0 "$status"
+_assert_eq "a finished run's jobs are read once per run" \
+  "runs-$HEAD jobs-300 status-$HEAD runs-$HEAD status-$HEAD" "$(_rest_calls)"
+_assert_contains "a finished run's jobs are read from its exact attempt" \
+  "api repos/example/repo/actions/runs/300/attempts/1/jobs?per_page=100 " "$(cat "$FAKE_GH_DIR/log")"
+_assert_not_contains "a finished run's jobs are not read as the latest attempt" \
+  "actions/runs/300/jobs?filter=latest" "$(cat "$FAKE_GH_DIR/log")"
+_assert_eq "the jobs cache is removed on exit" "" "$(ls -A "$_cache_tmp")"
+
+_actions_scenario 12
+_rest_green
+_rest "runs-$HEAD-1" "$(_runs "$(_wrun 300 in_progress "" 1)")"
+_rest jobs-300-1 "$(_jobs "$(_job 11 build in_progress "")")"
+_wait_watch 12
+_assert_eq "a waiting run sees the run finish" 0 "$status"
+_assert_eq "an unfinished run's jobs are read again" \
+  "runs-$HEAD jobs-300 status-$HEAD runs-$HEAD jobs-300 status-$HEAD" "$(_rest_calls)"
+_assert_contains "an unfinished run's jobs are its latest attempt's" \
+  "api repos/example/repo/actions/runs/300/jobs?filter=latest&per_page=100 " "$(cat "$FAKE_GH_DIR/log")"
+
+_actions_scenario 12
+_rest_green
+_rest "runs-$HEAD-1" '{"message":"API rate limit exceeded"}' 403 \
+  "X-Ratelimit-Remaining: 0" "X-Ratelimit-Reset: 1792073710"
+_wait_watch 12
+_assert_eq "a waiting run waits out an Actions rate limit" 0 "$status"
+_assert_eq "the Actions rate limit wait used the reset time" 1060 "$(cat "$_clock")"
+_assert_eq "the Actions read resumes after the rate limit" \
+  "runs-$HEAD runs-$HEAD jobs-300 status-$HEAD" "$(_rest_calls)"
+
+_actions_scenario 12
+_rest_green
+_rest "runs-$HEAD" "" 502
+_clock=$(_tmpdir)/clock
+printf '1000\n' >"$_clock"
+out=$(GIT_TOOLS_TEST_PR_WATCH_CLOCK="$_clock" PATH="$bin_dir:$PATH" git -C "$repo" pr-watch 12 2>/dev/null)
+status=$?
+_assert_contains "a failing Actions read is retried, then reported" "result: 3 reason=transient prs=12" "$out"
+_assert_eq "a failing Actions read is tried three times" \
+  "runs-$HEAD runs-$HEAD runs-$HEAD" "$(_rest_calls)"
+
+_actions_scenario 12
+_rest_green
+_nojq_path=$(_path_without_jq "$bin_dir:$PATH")
+_jq=$(command -v jq)
+out=$(PATH="$_nojq_path" FAKE_JQ="$_jq" git -C "$repo" pr-watch 12 2>"$FAKE_GH_DIR/stderr")
+status=$?
+err=$(cat "$FAKE_GH_DIR/stderr")
+_assert_eq "without jq unreadable checks stall" 8 "$status"
+_assert_contains "without jq the pull request stalls" "pr=12 state=stall reason=checks-unreadable" "$out"
+_assert_contains "without jq the hint names jq" \
+  "judging pull requests by state only (install jq to read checks through the Actions API)" "$err"
+_assert_eq "without jq nothing is read through the Actions API" "" "$(_rest_calls)"
+_assert_contains "without jq the stall hint names jq" \
+  "action: pr=12 this token cannot read the repository's checks; install jq to read them through the Actions API" "$out"
+
+_actions_scenario 12 '{"mergeStateStatus":"UNSTABLE"}'
+_rest_green
+_watch 12
+_assert_eq "visible checks passed under UNSTABLE is pending" 8 "$status"
+_assert_contains "UNSTABLE with Actions checks passed record" "pr=12 state=pending reason=checks-partial" "$out"
+
+_actions_scenario 12 '{"mergeStateStatus":"UNSTABLE"}'
+_rest_green
+_wait_watch 12
+_assert_eq "checks-partial stalls after the head grace" 8 "$status"
+_assert_contains "checks-partial stall record" "pr=12 state=stall reason=checks-partial" "$out"
+_assert_contains "checks-partial hint" "action: pr=12 some checks are not visible to this token" "$out"
+_assert_eq "checks-partial was checked until the grace passed" 1300 "$(cat "$_clock")"
+
+_scenario
+_serve 1 "$(_response "$(_green_pr 12 '{"mergeStateStatus":"UNSTABLE"}')")"
+_watch 12
+_assert_contains "readable checks passed under UNSTABLE stay green" "pr=12 state=done reason=green" "$out"
+
+# --- repositories without CI ---------------------------------------------------
+
+_CI_TIP=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+# A CI probe response for one pull request. Args: head-workflows base-workflows
+# default-workflows [head-oid] [head-.github] [overrides]: each workflows
+# argument is none (no .github/workflows) or tree; head-.github is none, tree,
+# or blob; overrides is a JSON object merged into the repository (a key set to
+# null there is an unresolved object).
+_ci_body() {
+  local extra=${6:-}
+
+  [[ -n "$extra" ]] || extra='{}'
+  jq -cn --arg hw "$1" --arg bw "$2" --arg dw "$3" --arg head "${4:-$HEAD}" \
+    --arg hg "${5:-none}" --arg tip "$_CI_TIP" --argjson extra "$extra" '
+    def obj($t): if $t == "none" then null elif $t == "tree" then {__typename: "Tree"}
+      else {__typename: "Blob"} end;
+    def quiet: {__typename: "Commit", oid: $tip, statusCheckRollup: null,
+      checkSuites: {totalCount: 0}};
+    {data: {repository: ({
+      d: quiet, dw: obj($dw), dg: null,
+      h00: {__typename: "Commit", oid: $head}, hw00: obj($hw), hg00: obj($hg),
+      b00: quiet, bw00: obj($bw), bg00: null} * $extra)}}'
+}
+
+# Serve a CI probe response as probe M (or every probe when M is "all").
+_serve_ci() {
+  local m="$1" body="$2" name
+
+  name=ci-$m
+  [[ "$m" != all ]] || name=ci
+  printf '%s\n' "$body" >"$FAKE_GH_DIR/$name.json"
+}
+
+_probes() {
+  cat "$FAKE_GH_DIR/cn" 2>/dev/null || printf 0
+}
+
+_state_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_eq "no checks in a repository without CI exits zero" 0 "$status"
+_assert_contains "no-ci record" "pr=12 state=done reason=no-ci head=aaaaaaaaaaaa" "$out"
+_assert_contains "no-ci result" "result: 0 reason=no-ci prs=12" "$out"
+_assert_eq "no-ci is recorded as green, as the done-record contract lists" \
+  "$HEAD green" "$(_done_record "$_state/done/example_repo_12")"
+_assert_contains "the probe asks about the head commit" "h00=$HEAD" "$(cat "$FAKE_GH_DIR/ci-args")"
+_assert_contains "the probe asks about the base branch tip" "b00=refs/heads/main" "$(cat "$FAKE_GH_DIR/ci-args")"
+_assert_contains "the probe pins the host" "--hostname github.test" "$(cat "$FAKE_GH_DIR/ci-args")"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body tree none none)"
+_watch 12
+_assert_contains "workflows at the head keep waiting for checks" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none tree none)"
+_watch 12
+_assert_contains "workflows on the base branch keep waiting for checks" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none tree)"
+_watch 12
+_assert_contains "workflows on the default branch keep waiting for checks" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none "$HEAD" blob)"
+_watch 12
+_assert_contains "a .github that is not a directory is not proof of no CI" \
+  "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none cccccccccccccccccccccccccccccccccccccccc)"
+_watch 12
+_assert_contains "a probe of another commit is not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+printf '{"errors":[{"type":"FORBIDDEN","message":"no"}]}\n' >"$FAKE_GH_DIR/ci.json"
+_watch 12
+_assert_eq "a refused probe keeps today's exit status" 8 "$status"
+_assert_contains "a refused probe keeps waiting for checks" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeStateStatus":"BLOCKED","reviewDecision":"REVIEW_REQUIRED"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_contains "no CI under a blocked merge state is not done" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN"}')")"
+_serve 2 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_eq "no CI after the merge state settles exits zero" 0 "$status"
+_assert_contains "an UNKNOWN merge state, then CLEAN, ends no-ci" "pr=12 state=done reason=no-ci" "$out"
+_assert_eq "it took two checks" 2 "$(_calls)"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci 2 "$(_ci_body none none none)"
+_wait_watch 12
+_assert_eq "a probe that fails once, then answers, ends no-ci" 0 "$status"
+_assert_contains "the retried probe decides" "pr=12 state=done reason=no-ci" "$out"
+_assert_eq "the failed probe was not cached" 2 "$(_probes)"
+
+_scenario
+_serve 1 "$(_response "$(_green_pr 12)")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_eq "pull requests with checks are not probed" 0 "$(_probes)"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"state":"MERGED","mergeable":"UNKNOWN"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_eq "merged pull requests are not probed" 0 "$(_probes)"
+
+# CI without workflow files that reports on branch pushes.
+for _tip_case in \
+  'default tip statuses|{"d":{"statusCheckRollup":{"state":"SUCCESS"}}}' \
+  'default tip check suites|{"d":{"checkSuites":{"totalCount":1}}}' \
+  'base tip statuses|{"b00":{"statusCheckRollup":{"state":"PENDING"}}}' \
+  'base tip check suites|{"b00":{"checkSuites":{"totalCount":2}}}'; do
+  _scenario
+  _serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+  _serve_ci all "$(_ci_body none none none "$HEAD" none "${_tip_case#*|}")"
+  _watch 12
+  _assert_contains "${_tip_case%%|*} mean CI runs here" "pr=12 state=pending reason=no-checks-grace" "$out"
+done
+
+# Anything the probe cannot prove keeps waiting for checks.
+for _unresolved in 'unresolved head|{"h00":null}' 'deleted base branch|{"b00":null}' \
+  'unresolved default branch|{"d":null}' 'base tip of another type|{"b00":{"__typename":"Tree"}}'; do
+  _scenario
+  _serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+  _serve_ci all "$(_ci_body none none none "$HEAD" none "${_unresolved#*|}")"
+  _watch 12
+  _assert_contains "${_unresolved%%|*}: not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+done
+
+# Tip objects missing the activity fields cannot show the tips are quiet.
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none | jq -c 'del(.data.repository.d.checkSuites)')"
+_watch 12
+_assert_contains "a tip without its check suites is not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeable":"UNKNOWN"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_contains "no CI that never becomes mergeable stalls" "pr=12 state=stall reason=no-checks" "$out"
+_assert_contains "the stall names the mergeability" \
+  "action: pr=12 no checks, and the repository runs no CI, but GitHub reports it UNKNOWN" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeStateStatus":"BEHIND"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_contains "a BEHIND no-CI stall names the state alone" \
+  "action: pr=12 no checks, and the repository runs no CI, but the merge state is BEHIND" "$out"
+_assert_not_contains "a BEHIND no-CI stall does not blame a review" "a review or a required check" "$out"
+
+# The classifier's real record carries every token the no-CI rule reads, in
+# whatever order, so the fake gh fragment's hand-written record stays true.
+_record=$(_response "$(_pr 12 "[]" "[]")" | jq -r "$(
+  # shellcheck source=lib/git-tools-pr.sh
+  . "$ROOT/lib/git-tools-pr.sh" 2>/dev/null
+  # shellcheck source=lib/git-tools-pr-snapshot.sh
+  . "$ROOT/lib/git-tools-pr-snapshot.sh"
+  printf '%s' "$GT_PR_CHECKS_JQ"
+)")
+for _token in state=OPEN "head=$HEAD" headmatch=yes checks=none zero=- base=main; do
+  _assert_contains "a no-checks record carries $_token" " $_token" " $_record "
+done
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none | jq -c 'del(.data.repository.hw00)')"
+_watch 12
+_assert_contains "a response missing a path is not proof of no CI" "pr=12 state=pending reason=no-checks-grace" "$out"
+
+# Several pull requests in one chunk: the probe numbers only those it asks
+# about (13 and 15), so p00 and p01 must map back to them, not to 12 and 13.
+_scenario
+_serve 1 "$(_response "$(_green_pr 12)" "$(_pr 13 "[]" "[]")" "$(_pr 14 "[]" "[]")" "$(_pr 15 "[]" "[]")")"
+_ci_multi=$(jq -cn --arg h "$HEAD" --arg tip "$_CI_TIP" '
+  def quiet: {__typename: "Commit", oid: $tip, statusCheckRollup: null, checkSuites: {totalCount: 0}};
+  {data: {repository: {d: quiet, dw: null, dg: null,
+    h00: {__typename: "Commit", oid: $h}, hw00: null, hg00: null, b00: quiet, bw00: null, bg00: null,
+    h01: {__typename: "Commit", oid: $h}, hw01: {__typename: "Tree"}, hg01: null, b01: quiet, bw01: null, bg01: null,
+    h02: {__typename: "Commit", oid: $h}, hw02: null, hg02: null, b02: quiet, bw02: null, bg02: null}}}')
+_serve_ci all "$_ci_multi"
+_watch 12 13 14 15
+_assert_contains "a chunk: the green pull request stays green" "pr=12 state=done reason=green" "$out"
+_assert_contains "a chunk: the first probed pull request is no-ci" "pr=13 state=done reason=no-ci" "$out"
+_assert_contains "a chunk: the one with workflows keeps waiting" "pr=14 state=pending reason=no-checks-grace" "$out"
+_assert_contains "a chunk: the last probed pull request is no-ci" "pr=15 state=done reason=no-ci" "$out"
+_assert_eq "a chunk is probed in one query" 1 "$(_probes)"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeStateStatus":"HAS_HOOKS"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_contains "no CI under HAS_HOOKS is done" "pr=12 state=done reason=no-ci" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"autoMergeRequest":{"enabledAt":"2026-10-15T14:00:00Z"}}')")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_contains "no CI with auto-merge on waits for the merge" "pr=12 state=pending reason=merge-waiting" "$out"
+
+_state_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_eq "a waiting no-ci run records its exit" "0 done no-ci epoch" \
+  "$(_exit_record "$_state/exited/example_repo_12")"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]" '{"mergeStateStatus":"BLOCKED","reviewDecision":"REVIEW_REQUIRED"}')")"
+_serve_ci all "$(_ci_body none none none)"
+_wait_watch 12
+_assert_contains "no CI blocked past the grace stalls" "pr=12 state=stall reason=no-checks" "$out"
+_assert_contains "the stall names the merge state, not a missing workflow" \
+  "action: pr=12 no checks, and the repository runs no CI, but the merge state is BLOCKED" "$out"
+
+_scenario
+_serve 1 "$(_response "$(_pr 12 "[]" "[]")")"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_contains "the probe pins the repository" "-f owner=example -f name=repo" "$(cat "$FAKE_GH_DIR/ci-args")"
+
+_actions_scenario 12
+_rest "runs-$HEAD" "$(_runs)"
+_rest "status-$HEAD" "$(_statuses)"
+_serve_ci all "$(_ci_body none none none)"
+_watch 12
+_assert_eq "checks read through the Actions API are never probed" 0 "$(_probes)"
+
+gt_test_part_finish "$_failures"

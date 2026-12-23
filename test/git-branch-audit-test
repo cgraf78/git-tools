@@ -490,6 +490,7 @@ cross_format_bin=$(_tmpdir)
 cross_format_log=$(_tmpdir)/git-invocations
 cat >"$cross_format_bin/git" <<'EOF'
 #!/usr/bin/env bash
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
 if [[ "${1:-}" == patch-id ]]; then
   cat >/dev/null
   printf '1111111111111111111111111111111111111111 2222222222222222222222222222222222222222\n'
@@ -498,7 +499,7 @@ fi
 if [[ "${1:-}" == cherry ]]; then
   printf '%s\n' cherry >>"$GIT_CROSS_FORMAT_LOG"
 fi
-exec /usr/bin/git "$@"
+exec "$real" "$@"
 EOF
 chmod +x "$cross_format_bin/git"
 cross_format_output=$(cd "$sha256_repo" &&

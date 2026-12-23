@@ -219,15 +219,16 @@ chmod +x "$graph_bin/git-pr-restack"
 cat >"$graph_bin/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
 if [[ "${1:-} ${2:-} ${3:-} ${4:-}" == "remote get-url --push --all" ]]; then
   remote=${5:-}
-  url=$(/usr/bin/git config --get-all "remote.$remote.pushurl" 2>/dev/null || true)
-  [[ -n "$url" ]] || url=$(/usr/bin/git config --get-all "remote.$remote.url")
+  url=$("$real" config --get-all "remote.$remote.pushurl" 2>/dev/null || true)
+  [[ -n "$url" ]] || url=$("$real" config --get-all "remote.$remote.url")
   printf '%s\n' "$url"
   exit 0
 fi
 if [[ "${1:-} ${2:-} ${3:-}" == "remote get-url --all" ]]; then
-  /usr/bin/git config --get-all "remote.${4:-}.url"
+  "$real" config --get-all "remote.${4:-}.url"
   exit $?
 fi
 if [[ "${1:-}" == -c && "${2:-}" == url.*.insteadOf=* &&
@@ -243,7 +244,7 @@ if [[ "${1:-}" == -c && "${2:-}" == url.*.insteadOf=* &&
   done
   set -- "${rewritten[@]}"
 fi
-exec /usr/bin/git "$@"
+exec "$real" "$@"
 EOF
 chmod +x "$graph_bin/git"
 graph_result=$(cd "$graph_repo" && STACK_LOG="$graph_stack_log" \

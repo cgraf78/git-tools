@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # Hermetic Git environment for shell test harnesses.
 
+# Print a directory to put first on PATH so that `git` is GIT_TOOLS_TEST_REAL_GIT:
+# DIR, holding a link to it, or the exec-path directory a Git was picked from.
+# Apple's Git finds its subcommands and templates relative to the path it was
+# started by, so through a link it has no `git submodule`, for one.
+gt_test_git_bin() {
+  local dir="$1" real=$GIT_TOOLS_TEST_REAL_GIT
+
+  if [[ "$real" == */git-core/git ]]; then
+    dir=${real%/*}
+  else
+    ln -s "$real" "$dir/git" || return 1
+  fi
+  printf '%s\n' "$dir"
+}
+
 # Point the current suite at the real Git with private configuration.
 #
 # Fixtures and the tools under test both run plain `git`, so anything the

@@ -77,6 +77,7 @@ git_tools_commands() {
     return 77
   fi
   printf '%s\n' two
+  [[ -z "${EXTRA_COMMAND:-}" ]] || printf '%s\n' "$EXTRA_COMMAND"
 }
 EOF
 cat >"$fixture/support/sync-launcher-bootstrap" <<'EOF'
@@ -89,6 +90,7 @@ set -u
 name=${0##*/}
 name=${name%-test}
 : >"$RUNNER_STATE/$name.started"
+printf '%s\n' "$name" >>"$RUNNER_STATE/order"
 printf '%s\n' "${GIT_TOOLS_TEST_REAL_GIT:-default}" >"$RUNNER_STATE/$name.git"
 
 if [[ "${HANG_SUITE:-}" == "$name" ]]; then
@@ -108,7 +110,8 @@ if [[ "${ABORT_SUITE:-}" == "$name" ]]; then
   kill -KILL "$$"
 fi
 
-if [[ "$name" == runner || "$name" == launcher-bootstrap ]]; then
+if [[ -z "${ONE_AT_A_TIME:-}" ]] &&
+  [[ "$name" == runner || "$name" == launcher-bootstrap ]]; then
   count=0
   while [[ ! -e "$RUNNER_STATE/runner.started" ||
     ! -e "$RUNNER_STATE/launcher-bootstrap.started" ]]; do
@@ -126,7 +129,7 @@ case "$name" in
   launcher-bootstrap) sleep 0.01 ;;
 esac
 printf '%s-output\n' "$name"
-[[ "${FAIL_SUITE:-}" != "$name" ]] || exit 7
+[[ "${FAIL_SUITE:-}" != "$name" ]] || exit "${FAIL_STATUS:-7}"
 EOF
 chmod +x "$fixture/support/sync-launcher-bootstrap" "$fixture/test/run" \
   "$fixture/test/suite"
@@ -278,6 +281,166 @@ for os in Darwin Linux chosen; do
       "$(cat "$state/one.git" 2>/dev/null)" >&2
   fi
 done
+
+# A suite split into parts: its entry program lists test/<command>/*-test.
+mkdir "$fixture/test/lib" "$fixture/test/git-cleanup-repo"
+cp "$ROOT/test/lib/suite-parts.sh" "$fixture/test/lib/suite-parts.sh"
+cat >"$fixture/test/git-cleanup-repo-test" <<'EOF'
+#!/usr/bin/env bash
+ROOT=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+. "$ROOT/test/lib/suite-parts.sh" || exit 1
+gt_test_suite_parts "$ROOT" git-cleanup-repo "zeta alpha" "$@"
+EOF
+chmod +x "$fixture/test/git-cleanup-repo-test"
+for suite in zeta alpha; do
+  cp "$fixture/test/suite" "$fixture/test/git-cleanup-repo/$suite-test"
+done
+
+# Run the fixture with its split suite, one suite at a time. Extra arguments
+# are environment assignments.
+run_split() {
+  rm -rf "$state"
+  mkdir "$state"
+  run_status=0
+  env TMPDIR="$runner_tmp" RUNNER_STATE="$state" GIT_TOOLS_SKIP_SHELLCHECK=1 \
+    GIT_TOOLS_TEST_JOBS=1 ONE_AT_A_TIME=1 EXTRA_COMMAND=git-cleanup-repo \
+    "$@" "$fixture/test/run" >"$output" 2>&1 || run_status=$?
+}
+
+run_split
+if [[ "$run_status" == 0 && "$(tr '\n' ' ' <"$state/order")" == "zeta alpha runner launcher-bootstrap install extras shell-integration test-temp hermetic-git one two " ]]; then
+  pass "runner starts every part of a split suite, slow suites first"
+else
+  fail "runner starts every part of a split suite, slow suites first"
+  cat "$output" "$state/order" >&2
+fi
+if [[ "$(grep -e '-output$' "$output" | tail -n 3 | tr '\n' ' ')" == "two-output zeta-output alpha-output " ]]; then
+  pass "runner replays parts in the order their suite lists them"
+else
+  fail "runner replays parts in the order their suite lists them"
+fi
+if grep -Eq '^=== suite times: 1 jobs, [0-9]+ seconds ===$' "$output" &&
+  [[ "$(grep -Ec '^ *[0-9]+s test/' "$output")" == 11 ]] &&
+  grep -Eq '^ *[0-9]+s test/git-cleanup-repo/zeta-test$' "$output"; then
+  pass "runner reports how long every suite and part took"
+else
+  fail "runner reports how long every suite and part took"
+fi
+
+run_split FAIL_SUITE=alpha
+if [[ "$run_status" == 7 ]]; then
+  pass "a failing part fails the run"
+else
+  fail "a failing part fails the run"
+fi
+
+# A part that is missing, cannot run, or is not listed stops the run before
+# any suite starts, and stops the suite's own entry program too.
+part="$fixture/test/git-cleanup-repo/alpha-test"
+for broken in missing not-executable unlisted; do
+  case "$broken" in
+    missing) mv "$part" "$sandbox/alpha-test" ;;
+    not-executable) chmod -x "$part" ;;
+    unlisted) cp "$part" "$fixture/test/git-cleanup-repo/extra-test" ;;
+  esac
+  run_split
+  entry_status=0
+  env RUNNER_STATE="$state" "$fixture/test/git-cleanup-repo-test" \
+    >/dev/null 2>&1 || entry_status=$?
+  if [[ "$run_status" != 0 && "$entry_status" != 0 && ! -e "$state/order" ]] &&
+    grep -Eq '^error: .*git-cleanup-repo/(alpha|extra)-test$' "$output"; then
+    pass "a part that is $broken stops the run before any suite"
+  else
+    fail "a part that is $broken stops the run before any suite"
+    cat "$output" >&2
+  fi
+  case "$broken" in
+    missing) mv "$sandbox/alpha-test" "$part" ;;
+    not-executable) chmod +x "$part" ;;
+    unlisted) rm "$fixture/test/git-cleanup-repo/extra-test" ;;
+  esac
+done
+
+cp "$part" "$sandbox/alpha-test"
+printf 'if true; then\n' >>"$part"
+run_split
+if [[ "$run_status" != 0 ]]; then
+  pass "a part that does not parse fails the run"
+else
+  fail "a part that does not parse fails the run"
+fi
+mv "$sandbox/alpha-test" "$part"
+
+# The entry program runs every part, or one by name, and keeps the first failure.
+rm -f "$state/order"
+entry_status=0
+env RUNNER_STATE="$state" FAIL_SUITE=zeta \
+  "$fixture/test/git-cleanup-repo-test" >"$output" 2>&1 || entry_status=$?
+if [[ "$entry_status" == 7 && "$(tr '\n' ' ' <"$state/order")" == "zeta alpha " ]]; then
+  pass "a split suite run directly runs every part and keeps the failure"
+else
+  fail "a split suite run directly runs every part and keeps the failure"
+fi
+rm -f "$state/order"
+entry_status=0
+env RUNNER_STATE="$state" FAIL_SUITE=zeta FAIL_STATUS=130 \
+  "$fixture/test/git-cleanup-repo-test" >"$output" 2>&1 || entry_status=$?
+if [[ "$entry_status" == 130 && "$(cat "$state/order")" == zeta ]]; then
+  pass "an interrupted part ends a split suite run directly"
+else
+  fail "an interrupted part ends a split suite run directly"
+fi
+rm -f "$state/order"
+entry_status=0
+env RUNNER_STATE="$state" "$fixture/test/git-cleanup-repo-test" alpha \
+  >"$output" 2>&1 || entry_status=$?
+if [[ "$entry_status" == 0 && "$(cat "$state/order")" == alpha ]]; then
+  pass "a split suite run directly runs one named part"
+else
+  fail "a split suite run directly runs one named part"
+fi
+entry_status=0
+"$fixture/test/git-cleanup-repo-test" nonexistent >"$output" 2>&1 || entry_status=$?
+if [[ "$entry_status" == 2 ]]; then
+  pass "a split suite refuses an unknown part"
+else
+  fail "a split suite refuses an unknown part"
+fi
+
+# Every real part ends with `gt_test_part_finish`; one that stops early must
+# not pass.
+for common in "$ROOT"/test/*/common.sh; do
+  suite=$(basename "$(dirname "$common")")
+  entry_status=0
+  # shellcheck disable=SC2016 # expanded by the inner shell.
+  TMPDIR="$runner_tmp" "$BASH" -c '. "$1" || exit 1; exit 0' cut-short "$common" \
+    >"$output" 2>&1 || entry_status=$?
+  if [[ "$entry_status" == 1 ]] &&
+    grep -Fxq 'not ok - cut-short stopped before its end' "$output"; then
+    pass "a part of $suite that stops early fails"
+  else
+    fail "a part of $suite that stops early fails"
+    cat "$output" >&2
+  fi
+done
+
+# The default worker count follows the CPUs within bounds, except on Android.
+# shellcheck disable=SC2016 # expanded by the fake program.
+printf '#!/bin/sh\nprintf "%%s\\n" "$FAKE_CPUS"\n' >"$fake_bin/getconf"
+chmod +x "$fake_bin/getconf"
+for expected in "2 Linux 4" "6 Linux 6" "64 Linux 8" "junk Linux 4" "8 Android 4"; do
+  read -r cpus os jobs <<<"$expected"
+  run_split GIT_TOOLS_TEST_JOBS= FAKE_CPUS="$cpus" FAKE_OS="$os" \
+    PATH="$fake_bin:$PATH"
+  if [[ "$run_status" == 0 ]] && grep -q "^=== suite times: $jobs jobs," "$output"; then
+    pass "runner defaults to $jobs workers for $cpus CPUs on $os"
+  else
+    fail "runner defaults to $jobs workers for $cpus CPUs on $os"
+    cat "$output" >&2
+  fi
+done
+rm -rf "$state" "$fixture/test/git-cleanup-repo"
+mkdir "$state"
 
 # The runner must stop on TERM; an inherited ignored TERM that could not be
 # reset never reaches it, so the case would wait forever.

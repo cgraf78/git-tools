@@ -19,6 +19,8 @@ new README command sections short, and don't trim the existing reference.
 - `support/`: the install delegate (`install-checkout.sh`) and the launcher
   bootstrap template and sync script.
 - `test/<cmd>-test` per command, shared suites, and helpers in `test/lib/`.
+  A long suite is split into `test/<cmd>/<part>-test` programs, which its
+  `-test` file names; shared setup is in `test/<cmd>/common.sh`.
 
 ## Adding a command
 
@@ -46,10 +48,12 @@ a row in its command table.
 
 ## Testing
 
-- Local: `test/run`, or one suite directly (`test/git-pr-land-test`).
-  `test/run` runs 4 suites in parallel (`GIT_TOOLS_TEST_JOBS=1` for
-  serial), checks the launcher bootstrap blocks, and runs ShellCheck over the
-  inventory's listed programs when `shellcheck` is installed.
+- Local: `test/run`, or one suite or part directly
+  (`test/git-cleanup-repo-test`, `test/git-cleanup-repo-test worktrees`).
+  `test/run` checks the launcher bootstrap blocks, runs ShellCheck over the
+  inventory's listed programs when `shellcheck` is installed, and runs one
+  suite or part per CPU, 4 to 8 at a time (`GIT_TOOLS_TEST_JOBS=1` for
+  serial). It ends with how long each took; keep its `slow_commands` current.
 - CI: `GIT_TOOLS_SKIP_SHELLCHECK=1 test/run` on the shared shell matrix
   (Linux distros, macOS, WSL, Termux; profiles `base,jq`), plus a separate
   ShellCheck job. The Ubuntu Fish job runs
@@ -59,6 +63,9 @@ a row in its command table.
 
 ## Test isolation
 
+- The parts of a split suite run at the same time and share no state: a case
+  that needs an earlier case's repository belongs in the same part. A part
+  sources `common.sh` and ends with `gt_test_part_finish`.
 - Command suites use `test/lib/test-temp.sh` for temp dirs and
   `gt_test_git_isolate` (`test/lib/hermetic-git.sh`) to move HOME and XDG
   under the suite root, with `GIT_CONFIG_NOSYSTEM=1` and a private

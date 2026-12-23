@@ -167,8 +167,7 @@ _try_pr_state() {
 
   command -v gh >/dev/null 2>&1 || return 0
   gt_load_current_repo_identity_cached "$_repo_root" >/dev/null 2>&1 || return 0
-  GH_REPO="$GT_CURRENT_REPO_SPEC" GH_HOST="$GT_CURRENT_REPO_HOST" \
-    gh auth status --hostname "$GT_CURRENT_REPO_HOST" >/dev/null 2>&1 || return 0
+  gt_gh_authenticated || return 0
 
   _view=$(gt_pr_view_tsv "" 2>/dev/null || true)
   [[ -n "$_view" ]] || return 0

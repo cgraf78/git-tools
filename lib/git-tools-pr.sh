@@ -74,14 +74,23 @@ gt_refuse_external_checkout() {
   esac
 }
 
+# @brief Test whether gh can sign in to the loaded repository's host.
+#
+# Ask about the account gh would use. The plain check also fails for a stale
+# stored login that a valid token variable overrides. gh before 2.57 has no
+# --active and rejects it, so ask those versions the plain question.
+gt_gh_authenticated() {
+  local -x GH_REPO="$GT_CURRENT_REPO_SPEC" GH_HOST="$GT_CURRENT_REPO_HOST"
+  gh auth status --active --hostname "$GH_HOST" >/dev/null 2>&1 ||
+    gh auth status --hostname "$GH_HOST" >/dev/null 2>&1
+}
+
 gt_require_gh() {
   command -v gh >/dev/null 2>&1 ||
     gt_usage_error "gh is not installed or not on PATH"
   gt_load_current_repo_identity ||
     gt_die "could not resolve the current GitHub repository"
-  GH_REPO="$GT_CURRENT_REPO_SPEC" GH_HOST="$GT_CURRENT_REPO_HOST" \
-    gh auth status --hostname "$GT_CURRENT_REPO_HOST" >/dev/null 2>&1 ||
-    gt_die "gh is not authenticated"
+  gt_gh_authenticated || gt_die "gh is not authenticated"
 }
 
 # @brief Run a gh PR operation pinned to the verified checkout repository.
@@ -1050,8 +1059,7 @@ gt_pr_load() {
 
   command -v gh >/dev/null 2>&1 || return 0
   gt_load_current_repo_identity >/dev/null 2>&1 || return 0
-  GH_REPO="$GT_CURRENT_REPO_SPEC" GH_HOST="$GT_CURRENT_REPO_HOST" \
-    gh auth status --hostname "$GT_CURRENT_REPO_HOST" >/dev/null 2>&1 || return 0
+  gt_gh_authenticated || return 0
 
   GT_PR_RECORDS=$(gt_pr_list_open_tsv 2>/dev/null || true)
   GT_PR_AVAILABLE=true

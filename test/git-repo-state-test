@@ -79,8 +79,10 @@ if [[ -n "${GH_CALL_LOG:-}" ]]; then
   printf '%s\n' "$*" >>"$GH_CALL_LOG"
 fi
 
+# Like gh before 2.57, which rejects --active.
 if [[ "$1 $2" == "auth status" ]]; then
-  exit 0
+  [[ "$3" != --active ]]
+  exit
 fi
 
 if [[ "$1 $2" == "repo view" ]]; then

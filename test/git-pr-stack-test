@@ -347,7 +347,7 @@ _assert_line "gh contract: repository discovery fields and jq" \
   'repo= host= argv=repo view --json nameWithOwner,url --jq [.nameWithOwner,.url] | @tsv' \
   "$contract_log"
 _assert_line "gh contract: auth hostname" \
-  'repo=github.test/example/repo host=github.test argv=auth status --hostname github.test' \
+  'repo=github.test/example/repo host=github.test argv=auth status --active --hostname github.test' \
   "$contract_log"
 _assert_line "gh contract: complete capped open inventory" \
   "repo=github.test/example/repo host=github.test argv=pr list --state open --limit 201 --json $pr_fields --jq $list_jq --repo github.test/example/repo" \

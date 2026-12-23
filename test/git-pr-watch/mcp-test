@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Time conversion, and the MCP transport.
+# shellcheck disable=SC2154 # common.sh sets the shared variables.
+
+set -uo pipefail
+
+# shellcheck source=test/git-pr-watch/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
+
+# --- time conversion ---------------------------------------------------------
+
+_epochs=$(
+  # shellcheck source=lib/git-tools-pr.sh
+  . "$ROOT/lib/git-tools-pr.sh" 2>/dev/null
+  # shellcheck source=lib/git-tools-pr-snapshot.sh
+  . "$ROOT/lib/git-tools-pr-snapshot.sh"
+  for _t in 1970-01-01T00:00:00Z 2024-01-31T12:00:00Z 2024-02-29T23:59:59Z \
+    2100-03-01T00:00:00.5Z; do
+    printf '%s ' "$(gt_iso_epoch "$_t")"
+  done
+  printf '%s ' "$(gt_http_date_epoch 'Mon, 1 Jan 2024 00:00:09 GMT')"
+  gt_iso_epoch 2024-13-01 || printf 'rejected'
+)
+_assert_eq "timestamps convert without date(1)" \
+  "0 1706702400 1709251199 4107542400 1704067209 rejected" "$_epochs"
+
+# Exercise the optional transport when the matrix host has supported Python.
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+  python3 "$ROOT/test/pr-watch-mcp-test.py" || _fail "MCP transport tests"
+fi
+
+gt_test_part_finish "$_failures"

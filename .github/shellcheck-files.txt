@@ -59,6 +59,11 @@ program	test/git-cleanup-repo/worktrees-test
 program	test/git-pr-checks-test
 program	test/git-pr-land-stack-test
 program	test/git-pr-land-test
+program	test/git-pr-land/base-sync-test
+program	test/git-pr-land/common.sh
+program	test/git-pr-land/external-worktrees-test
+program	test/git-pr-land/landing-test
+program	test/git-pr-land/preflight-test
 program	test/git-pr-open-test
 program	test/git-pr-ready-test
 program	test/git-pr-restack-test
@@ -66,6 +71,12 @@ program	test/git-pr-stack-test
 program	test/git-pr-submit-test
 program	test/git-pr-sync-stack-test
 program	test/git-pr-watch-test
+program	test/git-pr-watch/actions-api-test
+program	test/git-pr-watch/common.sh
+program	test/git-pr-watch/mcp-test
+program	test/git-pr-watch/results-test
+program	test/git-pr-watch/state-files-test
+program	test/git-pr-watch/waiting-test
 program	test/git-repo-state-test
 program	test/git-resolve-base-test
 program	test/git-stash-audit-test

@@ -202,8 +202,20 @@ exempt=" hermetic-git-test runner-test test-temp-test "
 unmigrated=" git-cleanup-repo-test git-pr-land-stack-test git-pr-land-test "
 for suite in "$ROOT"/test/*-test; do
   name=${suite##*/}
+  setup=$suite
+  # A split suite isolates Git in the common.sh that every part must source.
+  if [[ -d "${suite%-test}" ]]; then
+    setup=${suite%-test}/common.sh
+    for part in "${suite%-test}"/*-test; do
+      if grep -Eq '^\. ".*/common\.sh" \|\| exit 1$' "$part"; then
+        pass "${part#"$ROOT/test/"} sources its suite's setup"
+      else
+        fail "${part#"$ROOT/test/"} sources its suite's setup"
+      fi
+    done
+  fi
   [[ "$exempt$unmigrated" != *" $name "* ]] || continue
-  if grep -Eq '^[[:space:]]*gt_test_git_isolate ' "$suite"; then
+  if grep -Eq '^[[:space:]]*gt_test_git_isolate ' "$setup"; then
     pass "$name isolates Git"
   else
     fail "$name isolates Git"

@@ -160,6 +160,24 @@ custom_out=$(GIT_TOOLS_TEST_REAL_GIT="$custom_git" TEST_HELPER="$helper" \
 assert_eq "a preset GIT_TOOLS_TEST_REAL_GIT is honored, even with quotes" \
   "$(printf 'custom --version\n%s' "$custom_git")" "$custom_out"
 
+# A suite that puts Git first on PATH itself links to it, except to one in an
+# exec path, which may only work from its own directory.
+for real in "$custom_git" "$sandbox/libexec/git-core/git"; do
+  mkdir -p "$sandbox/linked" && rm -f "$sandbox/linked/git"
+  bin_dir=$(GIT_TOOLS_TEST_REAL_GIT="$real" /bin/bash -c '. "$1"; gt_test_git_bin "$2"' \
+    _ "$helper" "$sandbox/linked")
+  case "$real" in
+    */git-core/git)
+      assert_eq "a Git in an exec path runs from its own directory" \
+        "${real%/*} none" "$bin_dir $(readlink "$sandbox/linked/git" || printf none)"
+      ;;
+    *)
+      assert_eq "another Git is linked" "$sandbox/linked $real" \
+        "$bin_dir $(readlink "$sandbox/linked/git")"
+      ;;
+  esac
+done
+
 missing_rc=0
 TEST_HELPER="$helper" /bin/bash -c '
   . "$TEST_HELPER"

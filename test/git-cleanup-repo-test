@@ -53,9 +53,10 @@ trap 'exit 143' TERM
 # Run every case against the real Git with private configuration. A Git
 # launcher earlier on PATH, or the caller's global, system, or XDG settings
 # (hooks, ignore rules, default branch), must not influence fixtures or the tool.
-_hermetic_bin="$_suite_tmp_root/bin"
-mkdir "$_hermetic_bin" "$_suite_tmp_root/home" || exit 1
-ln -s "$GIT_TOOLS_TEST_REAL_GIT" "$_hermetic_bin/git" || exit 1
+# shellcheck source=test/lib/hermetic-git.sh
+. "$ROOT/test/lib/hermetic-git.sh"
+mkdir "$_suite_tmp_root/bin" "$_suite_tmp_root/home" || exit 1
+_hermetic_bin=$(gt_test_git_bin "$_suite_tmp_root/bin") || exit 1
 # Inherited Git variables (repository-local ones from a hook or alias,
 # command-scope configuration, templates, ref namespaces) and a BASH_ENV that
 # every child bash sources would retarget or reconfigure fixtures and tools.

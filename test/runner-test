@@ -89,6 +89,7 @@ set -u
 name=${0##*/}
 name=${name%-test}
 : >"$RUNNER_STATE/$name.started"
+printf '%s\n' "${GIT_TOOLS_TEST_REAL_GIT:-default}" >"$RUNNER_STATE/$name.git"
 
 if [[ "${HANG_SUITE:-}" == "$name" ]]; then
   printf '%s\n' "$$" >"$RUNNER_STATE/$name.pid"
@@ -242,6 +243,39 @@ for invalid_jobs in invalid 0 00 08; do
     pass "runner rejects worker count $invalid_jobs before tests"
   else
     fail "runner rejects worker count $invalid_jobs before tests"
+  fi
+done
+
+# On macOS the suites get the binary behind the /usr/bin/git shim, unless the
+# caller chose a Git or another one comes last on PATH.
+fake_bin="$sandbox/fake-bin"
+mkdir "$fake_bin"
+# shellcheck disable=SC2016 # expanded by the fake program.
+printf '#!/bin/sh\nprintf "%%s\\n" "$FAKE_OS"\n' >"$fake_bin/uname"
+chmod +x "$fake_bin/uname"
+behind_shim=default
+if [[ "$(type -a -p git | tail -n 1)" == /usr/bin/git ]]; then
+  behind_shim=$(env -u GIT_EXEC_PATH /usr/bin/git --exec-path)/git
+fi
+for os in Darwin Linux chosen; do
+  case "$os" in
+    Darwin) chosen="" expected=$behind_shim ;;
+    Linux) chosen="" expected=default ;;
+    chosen) chosen=/chosen/git expected=/chosen/git ;;
+  esac
+  rm -rf "$state"
+  mkdir "$state"
+  run_status=0
+  TMPDIR="$runner_tmp" RUNNER_STATE="$state" GIT_TOOLS_SKIP_SHELLCHECK=1 \
+    GIT_TOOLS_TEST_JOBS=2 GIT_TOOLS_TEST_REAL_GIT="$chosen" \
+    FAKE_OS="${os/chosen/Darwin}" GIT_EXEC_PATH=/stale PATH="$fake_bin:$PATH" \
+    "$fixture/test/run" >"$output" 2>&1 || run_status=$?
+  if [[ "$run_status" == 0 && "$(cat "$state/one.git")" == "$expected" ]]; then
+    pass "runner picks the Git under test ($os)"
+  else
+    fail "runner picks the Git under test ($os)"
+    printf '  expected: %s\n  actual:   %s\n' "$expected" \
+      "$(cat "$state/one.git" 2>/dev/null)" >&2
   fi
 done
 

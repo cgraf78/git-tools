@@ -98,6 +98,10 @@ if [[ "$1 $2" == "repo view" ]]; then
 fi
 
 if [[ "$1 $2" == "pr view" ]]; then
+  if [[ "${3:---}" == --* && " $* " == *" --repo "* ]]; then
+    echo "argument required when using the \`--repo\` flag" >&2
+    exit 1
+  fi
   printf '7\tOPEN\tfalse\tCLEAN\tfeature/state\t1111111111111111111111111111111111111111\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/7\tState PR\n'
   exit 0
 fi
@@ -210,6 +214,12 @@ _assert_contains "a branch without a PR, json" '"pr_available":false,"pr_lookup"
   "$(PATH="$no_pr_gh:$PATH" git -C "$repo" repo-state --json 2>&1)"
 _assert_contains "a failed lookup says unknown" $'\npr: unknown' \
   "$(PATH="$failing_gh:$PATH" git -C "$repo" repo-state 2>&1)"
+noisy_gh=$(_tmpdir)
+# shellcheck disable=SC2016 # The stub expands these.
+printf '#!/bin/sh\n[ "$1 $2" != "pr view" ] || echo "* Request at noon" >&2\nexec "%s" "$@"\n' "$bin_dir/gh" >"$noisy_gh/gh"
+chmod +x "$noisy_gh/gh"
+_assert_contains "messages on stderr stay out of the record" $'\npr_number=7\n' \
+  "$(PATH="$noisy_gh:$PATH" git -C "$repo" repo-state --porcelain 2>/dev/null)"
 _assert_contains "a found PR says so" "pr_lookup=found" \
   "$(PATH="$bin_dir:$PATH" git -C "$repo" repo-state --porcelain 2>&1)"
 
@@ -235,6 +245,7 @@ _git_init "$detached"
 git -C "$detached" checkout -q --detach HEAD
 result=$(PATH="$bin_dir:$PATH" git -C "$detached" repo-state --porcelain 2>&1)
 _assert_contains "detached HEAD reports DETACHED branch" "branch=DETACHED" "$result"
+_assert_contains "a detached HEAD has no PR" "pr_lookup=none" "$result"
 
 # Bare repositories keep their dedicated error.
 bare_parent=$(_tmpdir)

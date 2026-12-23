@@ -165,6 +165,18 @@ _assert_contains "the branch is gone" "obsolete=true" "$(cd "$detached" && git-s
 _assert_eq "a failed lookup keeps the stash" "" \
   "$(cd "$detached" && PATH="$broken_git:$PATH" git-stash-audit | grep 'obsolete=true')"
 
+unreadable_ref=$(git -C "$detached" rev-parse --absolute-git-dir)/refs/heads/gone
+printf 'garbage\n' >"$unreadable_ref"
+_assert_eq "an unreadable branch ref keeps the stash" "" \
+  "$(cd "$detached" && git-stash-audit 2>/dev/null | grep 'obsolete=true')"
+rm "$unreadable_ref"
+git -C "$detached" branch -q feature/gone
+_assert_eq "a branch that ends with the label keeps the stash" "" \
+  "$(cd "$detached" && git-stash-audit | grep 'obsolete=true')"
+git -C "$detached" branch -q -D feature/gone
+_assert_contains "without either, the stash is obsolete again" "obsolete=true" \
+  "$(cd "$detached" && git-stash-audit)"
+
 outside=$(_tmpdir)
 result=$(git -C "$outside" stash-audit 2>&1 || true)
 _assert_contains "requires git repo" "not inside a git repository" "$result"

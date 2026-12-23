@@ -81,6 +81,10 @@ if [[ "$1 $2" == "repo view" ]]; then
 fi
 
 if [[ "$1 $2" == "pr view" ]]; then
+  if [[ "${3:---}" == --* && " $* " == *" --repo "* ]]; then
+    echo "argument required when using the \`--repo\` flag" >&2
+    exit 1
+  fi
   case "${GH_PR_CASE:-ready}" in
     ready)
       printf '12\tOPEN\tfalse\tCLEAN\tfeature/a\t1111111111111111111111111111111111111111\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/12\tReady PR\n'

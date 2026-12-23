@@ -96,12 +96,22 @@ gt_current_branch() {
     gt_usage_error "detached HEAD is not supported"
 }
 
+# @brief Print one pull request as a tab-separated record: the target's, or
+# the current branch's for an empty target. gh finds the current branch itself
+# only without --repo, which gt_gh_pr always passes.
 gt_pr_view_tsv() {
   local target="$1" output expected_number="" expected_head=""
   local record_number record_head
   local -a args=(view) record_fields=()
   gt_validate_pr_target_repository "$target" || return 1
-  [[ -z "$target" ]] || args+=("$target")
+  [[ -n "$target" ]] || target=$(git symbolic-ref -q --short HEAD 2>/dev/null) || {
+    printf '%s: a detached HEAD has no pull request\n' "$gt_command" >&2
+    return 1
+  }
+  args+=("$target")
+  # gh chose the pull request for the branch; only a name that the caller gave
+  # is compared with the answer below.
+  [[ -n "$1" ]] || target=""
 
   # Keep field extraction in gh's structured output path. Human PR titles can
   # contain punctuation freely; using tab-separated fields avoids scraping the

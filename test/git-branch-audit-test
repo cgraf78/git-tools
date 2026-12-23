@@ -515,6 +515,16 @@ outside=$(_tmpdir)
 result=$(git -C "$outside" branch-audit 2>&1 || true)
 _assert_contains "requires git repo" "not inside a git repository" "$result"
 
+# A listing that failed must not look like "no branch has a pull request".
+failing_list=$(_tmpdir)
+_write_gh_stub "$failing_list"
+mv "$failing_list/gh" "$failing_list/gh-real"
+# shellcheck disable=SC2016 # The stub expands these.
+printf '#!/bin/sh\n[ "$1 $2" != "pr list" ] || exit 1\nexec "%s" "$@"\n' "$failing_list/gh-real" >"$failing_list/gh"
+chmod +x "$failing_list/gh"
+_assert_contains "a failed pull request listing is reported" "could not list pull requests" \
+  "$(PATH="$failing_list:$PATH" git -C "$repo" branch-audit 2>&1)"
+
 if ((_failures > 0)); then
   printf '%s failure(s)\n' "$_failures" >&2
   exit 1

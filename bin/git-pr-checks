@@ -219,6 +219,13 @@ _print_check() {
 gt_require_repo
 gt_require_gh
 
+# gh finds the current branch's pull request only without --repo, which
+# gt_gh_pr passes.
+if [[ -z "$_target" ]]; then
+  _view=$(gt_pr_view_tsv "") || gt_die "could not read the current branch's pull request"
+  _target=$(cut -f10 <<<"$_view")
+fi
+
 _target_repo_status=0
 gt_validate_pr_target_repository "$_target" || _target_repo_status=$?
 case "$_target_repo_status" in

@@ -58,6 +58,15 @@ _repo_view_count() {
   grep -c '^repo view' "$GH_CALL_LOG" 2>/dev/null || true
 }
 
+_assert_eq() {
+  if [[ "$3" == "$2" ]]; then
+    _pass "$1"
+  else
+    _fail "$1"
+    printf '  expected: %s\n  actual:   %s\n' "$2" "$3" >&2
+  fi
+}
+
 _git_init() {
   local repo="$1"
   git init -q --initial-branch=main "$repo"
@@ -91,6 +100,10 @@ if [[ "$1 $2" == "repo view" ]]; then
 fi
 
 if [[ "$1 $2" == "pr view" ]]; then
+  if [[ "${3:---}" == --* && " $* " == *" --repo "* ]]; then
+    echo "argument required when using the \`--repo\` flag" >&2
+    exit 1
+  fi
   printf '7\tOPEN\tfalse\tCLEAN\tfeature/state\t1111111111111111111111111111111111111111\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/7\tState PR\n'
   exit 0
 fi
@@ -176,10 +189,60 @@ result=$(PATH="$bin_dir:$PATH" git -C "$repo" repo-state --json 2>&1)
 _assert_contains "json includes dirty boolean" '"dirty":true' "$result"
 _assert_contains "json includes PR URL" '"pr_url":"https://github.test/example/repo/pull/7"' "$result"
 
+git -C "$repo" remote add hub https://github.test/example/repo
 unauthenticated_gh=$(_tmpdir)
 _write_unauthenticated_gh_stub "$unauthenticated_gh"
 result=$(PATH="$unauthenticated_gh:$PATH" git -C "$repo" repo-state --porcelain 2>&1)
 _assert_contains "works without authenticated gh" "pr_available=false" "$result"
+_assert_contains "without authenticated gh the PR is unknown" "pr_lookup=unknown" "$result"
+
+# "No pull request" and "no answer" must not read the same.
+_pr_view_gh() {
+  local dir
+  dir=$(_tmpdir)
+  _write_gh_stub "$dir"
+  mv "$dir/gh" "$dir/gh-real"
+  # shellcheck disable=SC2016 # The stub expands these.
+  printf '#!/bin/sh\nif [ "$1 $2" = "pr view" ]; then echo "%s" >&2; exit 1; fi\nexec "%s" "$@"\n' \
+    "$1" "$dir/gh-real" >"$dir/gh"
+  chmod +x "$dir/gh"
+  printf '%s\n' "$dir"
+}
+no_pr_gh=$(_pr_view_gh 'no pull requests found for branch feature/state')
+failing_gh=$(_pr_view_gh 'HTTP 502: Bad Gateway')
+_assert_contains "a branch without a PR says none" $'\npr: none' \
+  "$(PATH="$no_pr_gh:$PATH" git -C "$repo" repo-state 2>&1)"
+_assert_contains "a branch without a PR, json" '"pr_available":false,"pr_lookup":"none"' \
+  "$(PATH="$no_pr_gh:$PATH" git -C "$repo" repo-state --json 2>&1)"
+_assert_contains "a failed lookup says unknown" $'\npr: unknown' \
+  "$(PATH="$failing_gh:$PATH" git -C "$repo" repo-state 2>&1)"
+noisy_gh=$(_tmpdir)
+# shellcheck disable=SC2016 # The stub expands these.
+printf '#!/bin/sh\n[ "$1 $2" != "pr view" ] || echo "* Request at noon" >&2\nexec "%s" "$@"\n' "$bin_dir/gh" >"$noisy_gh/gh"
+chmod +x "$noisy_gh/gh"
+_assert_contains "messages on stderr stay out of the record" $'\npr_number=7\n' \
+  "$(PATH="$noisy_gh:$PATH" git -C "$repo" repo-state --porcelain 2>/dev/null)"
+_assert_contains "a found PR says so" "pr_lookup=found" \
+  "$(PATH="$bin_dir:$PATH" git -C "$repo" repo-state --porcelain 2>&1)"
+
+# gh reads the branch name 7 as pull request 7, which belongs to another branch.
+git -C "$repo" branch -q 7
+git -C "$repo" symbolic-ref HEAD refs/heads/7
+_assert_contains "a branch named like a number does not get that PR" $'\npr_available=false\n' \
+  "$(PATH="$bin_dir:$PATH" git -C "$repo" repo-state --porcelain 2>&1)"
+git -C "$repo" symbolic-ref HEAD refs/heads/feature/state
+git -C "$repo" branch -q -D 7
+git -C "$repo" remote remove hub
+
+# An unreadable index is not a clean worktree.
+unreadable=$(_tmpdir)
+_git_init "$unreadable"
+_assert_contains "a repository without a remote has no PR" $'\npr: none' "$(git -C "$unreadable" repo-state 2>&1)"
+printf 'changed\n' >>"$unreadable/README.md"
+printf 'broken' >"$unreadable/.git/index"
+result=$(git -C "$unreadable" repo-state 2>&1)
+_assert_eq "an unreadable worktree fails" 2 "$?"
+_assert_contains "an unreadable worktree says why" "could not read the worktree status" "$result"
 
 outside=$(_tmpdir)
 result=$(PATH="$bin_dir:$PATH" git -C "$outside" repo-state 2>&1 || true)
@@ -191,6 +254,7 @@ _git_init "$detached"
 git -C "$detached" checkout -q --detach HEAD
 result=$(PATH="$bin_dir:$PATH" git -C "$detached" repo-state --porcelain 2>&1)
 _assert_contains "detached HEAD reports DETACHED branch" "branch=DETACHED" "$result"
+_assert_contains "a detached HEAD has no PR" "pr_lookup=none" "$result"
 
 # Bare repositories keep their dedicated error.
 bare_parent=$(_tmpdir)
@@ -207,6 +271,7 @@ _assert_contains "subdir reports branch" "branch=feature/state" "$result"
 # Identity cache: byte-identical reports with a single `gh repo view`.
 cache_repo=$(_tmpdir)
 _git_init "$cache_repo"
+git -C "$cache_repo" switch -q -c feature/state
 export GH_CALL_LOG="$cache_repo/gh-calls.log"
 : >"$GH_CALL_LOG"
 miss_porcelain=$(PATH="$bin_dir:$PATH" git -C "$cache_repo" repo-state --porcelain 2>&1)

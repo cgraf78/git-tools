@@ -18,7 +18,11 @@ _tmpdir() { gt_test_temp_dir; }
 # A Git launcher earlier on PATH and the caller's global, system, or XDG
 # settings must not influence fixtures or the tools.
 _hermetic_bin=$(_tmpdir) || exit 1
-ln -s "$(type -a -p git | tail -n 1)" "$_hermetic_bin/git" || exit 1
+# The Git under test: a caller can name a build, and test/run names the binary
+# behind macOS's /usr/bin/git.
+GIT_TOOLS_TEST_REAL_GIT=${GIT_TOOLS_TEST_REAL_GIT:-$(type -a -p git | tail -n 1)}
+export GIT_TOOLS_TEST_REAL_GIT
+ln -s "$GIT_TOOLS_TEST_REAL_GIT" "$_hermetic_bin/git" || exit 1
 # Inherited Git variables (repository-local ones from a hook or alias,
 # command-scope configuration, templates, ref namespaces) and a BASH_ENV that
 # every child bash sources would retarget or reconfigure fixtures and tools.
@@ -487,11 +491,12 @@ EOF
   cat >"$dir/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
 if [[ "${1:-} ${2:-} ${3:-} ${4:-}" == "remote get-url --push --all" ]] &&
   [[ "${GIT_TEST_REAL_EFFECTIVE_PUSH_URL:-0}" != 1 ]]; then
   remote=${5:-}
-  url=$(/usr/bin/git config --get-all "remote.$remote.pushurl" 2>/dev/null || true)
-  [[ -n "$url" ]] || url=$(/usr/bin/git config --get-all "remote.$remote.url")
+  url=$("$real" config --get-all "remote.$remote.pushurl" 2>/dev/null || true)
+  [[ -n "$url" ]] || url=$("$real" config --get-all "remote.$remote.url")
   printf '%s\n' "$url"
   exit 0
 fi
@@ -509,7 +514,7 @@ if [[ "${GIT_TEST_REAL_EFFECTIVE_PUSH_URL:-0}" != 1 &&
   done
   set -- "${rewritten[@]}"
 fi
-exec /usr/bin/git "$@"
+exec "$real" "$@"
 EOF
 
   chmod +x "$dir/git-pr-stack" "$dir/git-pr-land" "$dir/git-pr-restack" \
@@ -520,10 +525,11 @@ _write_worktree_list_failure_git() {
   cat >"$1/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
 if [[ "${1:-}" == worktree && "${2:-}" == list ]]; then
   exit 88
 fi
-exec /usr/bin/git "$@"
+exec "$real" "$@"
 EOF
   chmod +x "$1/git"
 }
@@ -965,7 +971,7 @@ chain_stack_output=$(cd "$chain_stack_repo" &&
     STACK_LOG="$chain_stack_log" \
     GIT_SSH_COMMAND="$(printf %q "$chain_stack_ssh")" \
     GIT_TEST_SSH_REPO="$chain_stack_expected" \
-    /usr/bin/git \
+    "$GIT_TOOLS_TEST_REAL_GIT" \
     -c "url.file://$chain_stack_unrelated.insteadOf=$chain_stack_effective" \
     -c "url.file://$chain_stack_unrelated.pushInsteadOf=$chain_stack_effective" \
     pr-land-stack 1 2>&1) || chain_stack_rc=$?
@@ -1294,8 +1300,9 @@ mkdir -p "$publish_root/bin" "$publish_root/lib"
 cat >"$publish_bin/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
 if [[ "${1:-} ${2:-} ${3:-}" == "remote get-url --all" ]]; then
-  /usr/bin/git config --get-all "remote.${4:-}.url"
+  "$real" config --get-all "remote.${4:-}.url"
   exit $?
 fi
 exec "$STACK_FAKE_GIT" "$@"

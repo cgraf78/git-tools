@@ -183,6 +183,7 @@ EOF
   cat >"$1/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
 if [[ -n "${GIT_TEST_FORBIDDEN_SECRET:-}" &&
   "$*" == *"$GIT_TEST_FORBIDDEN_SECRET"* ]]; then
   ps -o args= -p "$$" -p "$PPID" >"${GIT_TEST_SECRET_PS_LOG:?}"
@@ -191,7 +192,7 @@ fi
 if [[ "${GIT_TEST_MUTATE_PUSH:-0}" == 1 &&
   " $* " == *" push "* && ! -e "${GIT_TEST_MUTATE_MARKER:?}" ]]; then
   : >"$GIT_TEST_MUTATE_MARKER"
-  /usr/bin/git config remote.origin.pushurl \
+  "$real" config remote.origin.pushurl \
     "${GIT_TEST_MUTATED_PUSH_URL:?}"
 fi
 if [[ "${1:-} ${2:-} ${3:-} ${4:-}" == "remote get-url --push --all" ]]; then
@@ -200,13 +201,13 @@ if [[ "${1:-} ${2:-} ${3:-} ${4:-}" == "remote get-url --push --all" ]]; then
     printf '%s\n' "$GIT_TEST_EXPANDED_PUSH_URL"
     exit 0
   fi
-  url=$(/usr/bin/git config --get-all "remote.$remote.pushurl" 2>/dev/null || true)
-  [[ -n "$url" ]] || url=$(/usr/bin/git config --get-all "remote.$remote.url")
+  url=$("$real" config --get-all "remote.$remote.pushurl" 2>/dev/null || true)
+  [[ -n "$url" ]] || url=$("$real" config --get-all "remote.$remote.url")
   printf '%s\n' "$url"
   exit 0
 fi
 if [[ "${1:-} ${2:-} ${3:-}" == "remote get-url --all" ]]; then
-  /usr/bin/git config --get-all "remote.${4:-}.url"
+  "$real" config --get-all "remote.${4:-}.url"
   exit $?
 fi
 if [[ "${1:-}" == -c && "${2:-}" == url.*.insteadOf=* &&
@@ -231,15 +232,15 @@ if [[ -n "${GIT_TEST_MOVE_HEAD_ON_SECOND_LOOKUP:-}" &&
   count=$((count + 1))
   printf '%s\n' "$count" >"$GIT_TEST_HEAD_LOOKUP_COUNT"
   if ((count == 2)); then
-    old=$(/usr/bin/git rev-parse HEAD)
-    tree=$(/usr/bin/git rev-parse "$old^{tree}")
+    old=$("$real" rev-parse HEAD)
+    tree=$("$real" rev-parse "$old^{tree}")
     moved=$(printf 'pre-create lookup race\n' |
-      /usr/bin/git commit-tree "$tree" -p "$old")
-    /usr/bin/git push --quiet "$GIT_TEST_MOVE_HEAD_ON_SECOND_LOOKUP" \
+      "$real" commit-tree "$tree" -p "$old")
+    "$real" push --quiet "$GIT_TEST_MOVE_HEAD_ON_SECOND_LOOKUP" \
       "$moved:refs/heads/feature/open"
   fi
 fi
-exec /usr/bin/git "$@"
+exec "$real" "$@"
 EOF
   chmod +x "$1/git"
 

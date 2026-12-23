@@ -10,6 +10,15 @@ ROOT=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # this themselves.
 export GIT_TOOLS_TEST_PATH_GIT=1
 
+# macOS's /usr/bin/git is a shim that looks up the active developer tools on
+# every call, which takes about three times as long as running Git itself. The
+# suites start Git tens of thousands of times, so name the binary behind it.
+if [[ -z "${GIT_TOOLS_TEST_REAL_GIT:-}" && "$(uname -s)" == Darwin &&
+  "$(type -a -p git | tail -n 1)" == /usr/bin/git ]]; then
+  real_git=$(env -u GIT_EXEC_PATH /usr/bin/git --exec-path)/git || real_git=""
+  [[ ! -x "$real_git" ]] || export GIT_TOOLS_TEST_REAL_GIT="$real_git"
+fi
+
 # shellcheck source=lib/git-tools-inventory.sh
 . "$ROOT/lib/git-tools-inventory.sh"
 

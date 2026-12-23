@@ -114,6 +114,7 @@ _write_command_stubs() {
   cat >"$bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
 
 printf 'repo=%s host=%s %s\n' "${GH_REPO:-}" "${GH_HOST:-}" "$*" \
   >>"${GH_LOG:?}"
@@ -126,7 +127,7 @@ if [[ "$1 $2" == "repo view" ]]; then
   if [[ "$*" == *"--json defaultBranchRef"* ]]; then
     printf 'main\n'
   else
-    configured=$(/usr/bin/git config --get remote.origin.url 2>/dev/null || true)
+    configured=$("$real" config --get remote.origin.url 2>/dev/null || true)
     if [[ "$configured" == *foreign/repo* ]]; then
       printf 'foreign/repo\thttps://github.test/foreign/repo\n'
     else
@@ -189,16 +190,17 @@ EOF
   cat >"$bin/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+real=${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}
 
 if [[ "${1:-} ${2:-} ${3:-} ${4:-}" == "remote get-url --push --all" ]]; then
   remote=${5:-}
-  url=$(/usr/bin/git config --get-all "remote.$remote.pushurl" 2>/dev/null || true)
-  [[ -n "$url" ]] || url=$(/usr/bin/git config --get-all "remote.$remote.url")
+  url=$("$real" config --get-all "remote.$remote.pushurl" 2>/dev/null || true)
+  [[ -n "$url" ]] || url=$("$real" config --get-all "remote.$remote.url")
   printf '%s\n' "$url"
   exit 0
 fi
 if [[ "${1:-} ${2:-} ${3:-}" == "remote get-url --all" ]]; then
-  /usr/bin/git config --get-all "remote.${4:-}.url"
+  "$real" config --get-all "remote.${4:-}.url"
   exit $?
 fi
 if [[ "${1:-}" == -c && "${2:-}" == url.*.insteadOf=* &&
@@ -219,28 +221,28 @@ if [[ "${GIT_TEST_MOVE_MAIN_AFTER_SWITCH:-0}" == 1 &&
   # Simulate a checkout hook or concurrent local Git process advancing main
   # after switch itself reports success. Keep the tree identical so only an
   # explicit OID verification can observe the race.
-  /usr/bin/git "$@"
-  old=$(/usr/bin/git rev-parse HEAD)
-  tree=$(/usr/bin/git rev-parse "$old^{tree}")
+  "$real" "$@"
+  old=$("$real" rev-parse HEAD)
+  tree=$("$real" rev-parse "$old^{tree}")
   moved=$(printf 'concurrent main movement\n' |
-    /usr/bin/git commit-tree "$tree" -p "$old")
-  /usr/bin/git update-ref refs/heads/main "$moved" "$old"
+    "$real" commit-tree "$tree" -p "$old")
+  "$real" update-ref refs/heads/main "$moved" "$old"
   exit 0
 fi
 if [[ "${GIT_TEST_MOVE_FEATURE_DURING_OPEN:-0}" == 1 &&
   "${1:-} ${2:-}" == "status --porcelain" ]]; then
-  branch=$(/usr/bin/git symbolic-ref -q --short HEAD 2>/dev/null || true)
+  branch=$("$real" symbolic-ref -q --short HEAD 2>/dev/null || true)
   if [[ "$branch" == pr/* && ! -e "${GIT_TEST_MOVE_FEATURE_MARKER:?}" ]]; then
-    feature=$(/usr/bin/git rev-parse HEAD)
-    main=$(/usr/bin/git rev-parse refs/heads/main)
+    feature=$("$real" rev-parse HEAD)
+    main=$("$real" rev-parse refs/heads/main)
     # pr-submit checks cleanliness once before restoring main; pr-open checks it
     # again afterward. Mutate only at that second boundary so the regression
     # exercises the cross-command handoff rather than the earlier local guard.
     if [[ "$main" != "$feature" ]]; then
-      tree=$(/usr/bin/git rev-parse "$feature^{tree}")
+      tree=$("$real" rev-parse "$feature^{tree}")
       moved=$(printf 'concurrent feature movement\n' |
-        /usr/bin/git commit-tree "$tree" -p "$feature")
-      /usr/bin/git update-ref "refs/heads/$branch" "$moved" "$feature"
+        "$real" commit-tree "$tree" -p "$feature")
+      "$real" update-ref "refs/heads/$branch" "$moved" "$feature"
       printf '%s\n' "$moved" >"$GIT_TEST_MOVE_FEATURE_MARKER"
     fi
   fi
@@ -248,16 +250,16 @@ fi
 if [[ "${GIT_TEST_RETARGET_REPO_DURING_OPEN:-0}" == 1 &&
   "${1:-} ${2:-}" == "rev-parse --git-dir" &&
   ! -e "${GIT_TEST_RETARGET_REPO_MARKER:?}" ]]; then
-  branch=$(/usr/bin/git symbolic-ref -q --short HEAD 2>/dev/null || true)
+  branch=$("$real" symbolic-ref -q --short HEAD 2>/dev/null || true)
   if [[ "$branch" == pr/* ]]; then
-    feature=$(/usr/bin/git rev-parse HEAD)
-    main=$(/usr/bin/git rev-parse refs/heads/main)
+    feature=$("$real" rev-parse HEAD)
+    main=$("$real" rev-parse refs/heads/main)
     # The base ref differs only after pr-submit restores it, which identifies
     # pr-open's fresh-process identity lookup without a production test hook.
     if [[ "$main" != "$feature" ]]; then
-      /usr/bin/git config remote.origin.url \
+      "$real" config remote.origin.url \
         https://github.test/foreign/repo.git
-      /usr/bin/git config \
+      "$real" config \
         "url.${GIT_TEST_RETARGET_REMOTE:?}.insteadOf" \
         https://github.test/foreign/repo.git
       : >"$GIT_TEST_RETARGET_REPO_MARKER"
@@ -276,10 +278,10 @@ if [[ "${GIT_TEST_PARTIAL_REV_LIST:-0}" == 1 &&
   "${1:-} ${2:-}" == "rev-list --reverse" ]]; then
   # Emit a plausible prefix before failing. Process substitution can hide this
   # producer status and tempt the caller to describe only part of the history.
-  /usr/bin/git "$@" | sed -n '1p'
+  "$real" "$@" | sed -n '1p'
   exit 73
 fi
-exec /usr/bin/git "$@"
+exec "$real" "$@"
 EOF
   chmod +x "$bin/git"
 }

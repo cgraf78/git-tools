@@ -80,7 +80,16 @@ if [[ "$1 $2" == "repo view" ]]; then
   exit 0
 fi
 
+if [[ "$1 $2" == "pr view" && "$3" == feature/a ]]; then
+  printf '12\tOPEN\tfalse\tCLEAN\tfeature/a\t1111111111111111111111111111111111111111\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/12\tPR\n'
+  exit 0
+fi
+
 if [[ "$1 $2" == "pr checks" ]]; then
+  if [[ "${3:---}" == --* && " $* " == *" --repo "* ]]; then
+    echo "argument required when using the \`--repo\` flag" >&2
+    exit 1
+  fi
   if [[ "$*" == *"--watch"* ]]; then
     exit 0
   fi
@@ -127,6 +136,12 @@ status=$?
 _assert_status "passing checks exit zero" 0 "$status"
 _assert_contains "summarizes passing checks" "checks: pass (2 pass)" "$result"
 _assert_contains "prints check detail" "pass  build [ci] state=SUCCESS" "$result"
+
+git -C "$repo" switch -q -c feature/a
+result=$(PATH="$bin_dir:$PATH" git -C "$repo" pr-checks 2>&1)
+_assert_status "without a target the current branch's checks are read" 0 "$?"
+_assert_contains "without a target the pull request is named by its URL" \
+  "pr checks https://github.test/example/repo/pull/12 --json" "$(<"$log")"
 
 result=$(PATH="$bin_dir:$PATH" git -C "$repo" pr-checks 12 --porcelain 2>&1)
 status=$?

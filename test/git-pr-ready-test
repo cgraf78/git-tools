@@ -128,6 +128,7 @@ echo "=== git pr-ready ==="
 repo=$(_tmpdir)
 bin_dir=$(_tmpdir)
 _git_init "$repo"
+git -C "$repo" switch -q -c feature/a
 _write_gh_stub "$bin_dir"
 
 result=$(PATH="$bin_dir:$PATH" git -C "$repo" pr-ready 2>&1)

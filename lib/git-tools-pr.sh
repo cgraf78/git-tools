@@ -109,9 +109,12 @@ gt_pr_view_tsv() {
     return 1
   }
   args+=("$target")
-  # gh chose the pull request for the branch; only a name that the caller gave
-  # is compared with the answer below.
-  [[ -n "$1" ]] || target=""
+  # gh reads a branch named 141 as pull request 141, so the answer for the
+  # current branch must name it.
+  [[ -n "$1" ]] || {
+    expected_head=$target
+    target=""
+  }
 
   # Keep field extraction in gh's structured output path. Human PR titles can
   # contain punctuation freely; using tab-separated fields avoids scraping the

@@ -246,8 +246,6 @@ if [[ "$1 $2" == "pr view" ]]; then
   if [[ "${3:-}" != --* ]]; then
     target="${3:-}"
   fi
-  # The fixture's current branch, asked for when the caller names no target.
-  [[ "$target" != main ]] || target=2
   if [[ "${GH_VIEW_CASE:-}" == rebound ]]; then
     printf '3\tOPEN\tfalse\tCLEAN\tfeature/c\t1111111111111111111111111111111111111111\tfeature/b\texample/repo\tfalse\thttps://github.test/example/repo/pull/3\tRebound PR\n'
     exit 0
@@ -312,6 +310,7 @@ echo "=== git pr-stack ==="
 repo=$(_tmpdir)
 bin_dir=$(_tmpdir)
 _git_init "$repo"
+git -C "$repo" switch -q -c feature/b
 _write_gh_stub "$bin_dir"
 
 result=$(PATH="$bin_dir:$PATH" git -C "$repo" pr-stack 2>&1)

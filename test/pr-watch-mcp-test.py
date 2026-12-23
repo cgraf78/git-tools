@@ -77,6 +77,7 @@ class Client:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             env={**os.environ, "GIT_CEILING_DIRECTORIES": str(cwd.parent.resolve()), **(env or {})},
+            start_new_session=True,
         )
         self.buffer = bytearray()
 
@@ -354,7 +355,9 @@ else:
         [registration] = (state / "watchers").glob("example_repo_12.*")
         watcher = int(registration.suffix[1:])
         receipt = state / "exited/example_repo_12"
-        client.process.kill()
+        # `python3` can be a launcher that keeps the interpreter as a child. The
+        # client's group holds both, and the watcher has a session of its own.
+        os.killpg(client.process.pid, signal.SIGKILL)
         client.process.wait(timeout=5)
         try:
             end = time.monotonic() + 5

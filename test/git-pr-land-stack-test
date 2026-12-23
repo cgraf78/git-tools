@@ -1379,11 +1379,14 @@ snapshot_out=$(
     [[ -f "$_tool_tmp/bin/$tool" ]] || printf 'missing %s\n' "$tool"
     while IFS= read -r lib; do
       [[ -f "$_tool_tmp/lib/$lib" ]] || printf 'missing %s for %s\n' "$lib" "$tool"
+      libs=$((${libs:-0} + 1))
     done < <(sed -n 's|^\. "\$_root/lib/\(.*\)"$|\1|p' "$_tool_tmp/bin/$tool")
   done
   rm -rf "$_tool_tmp"
+  # Reached only if the function was found, and proof that libraries were read.
+  ((${libs:-0} < 4)) || printf 'checked\n'
 )
-_assert_eq "snapshot includes every landing tool and the libraries they source" "" "$snapshot_out"
+_assert_eq "snapshot includes every landing tool and the libraries they source" "checked" "$snapshot_out"
 
 if ((_failures > 0)); then
   printf '%s failure(s)\n' "$_failures" >&2

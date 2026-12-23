@@ -124,10 +124,15 @@ _stash_ref() {
   printf 'stash@{%s}\n' "$1"
 }
 
+# Git writes "(no branch)" for a stash made on a detached HEAD. No branch of
+# that name can be gone, so such a stash has no branch here.
 _branch_from_subject() {
   local subject="$1"
 
   case "$subject" in
+    "On (no branch): "* | "WIP on (no branch): "*)
+      printf '\n'
+      ;;
     "On "*": "*)
       subject=${subject#On }
       printf '%s\n' "${subject%%: *}"
@@ -142,8 +147,12 @@ _branch_from_subject() {
   esac
 }
 
+# Only exit 1 means that the ref is not there. After any other failure the
+# branch counts as present, because its stash may be dropped otherwise.
 _branch_exists() {
-  [[ -n "$1" ]] && git show-ref --verify --quiet "refs/heads/$1"
+  local rc=0
+  git show-ref --verify --quiet "refs/heads/$1" || rc=$?
+  ((rc != 1))
 }
 
 _is_obsolete() {

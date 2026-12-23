@@ -284,6 +284,11 @@ The command does not require GitHub access. If `gh` is unavailable or
 unauthenticated, local repository state is still reported. When PR data is
 available, lookup is pinned to the checkout repository.
 
+`pr: none` means that GitHub knows no pull request for the branch, and
+`pr: unknown` that it gave no answer. `--porcelain` and `--json` say `found`,
+`none`, or `unknown` in `pr_lookup`. A worktree whose status cannot be read is
+an error, never a clean one.
+
 ### `git pr-stack`
 
 Discovers the linear GitHub PR stack connected to a target PR and prints it in
@@ -931,7 +936,8 @@ git stash-audit --drop-obsolete --yes
 ```
 
 Obsolete classification is conservative: a stash is obsolete only when Git's
-stash subject identifies a local origin branch and that local branch is gone.
+stash subject identifies a local origin branch and that local branch is gone. A
+stash made on a detached HEAD has no such branch and is never obsolete.
 
 ### `git worktree-audit`
 

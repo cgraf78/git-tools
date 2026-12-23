@@ -136,6 +136,35 @@ _assert_eq "all stashes removed" 0 "$(git -C "$repo" stash list | wc -l | tr -d 
 result=$(git -C "$repo" stash-audit --show nope 2>&1 || true)
 _assert_contains "validates stash index" "stash index must be a non-negative integer" "$result"
 
+# A stash made on a detached HEAD names no branch, so none can be gone.
+detached=$(_tmpdir)
+_git_init "$detached"
+git -C "$detached" switch -q --detach
+printf 'one\n' >>"$detached/README.md"
+git -C "$detached" stash push -m named >/dev/null
+printf 'two\n' >>"$detached/README.md"
+git -C "$detached" stash push >/dev/null
+_assert_contains "Git still names a detached HEAD this way" "WIP on (no branch): " "$(git -C "$detached" stash list)"
+_assert_contains "detached stash has no branch and is not obsolete" $'\t\tfalse\tOn (no branch): named' \
+  "$(git -C "$detached" stash-audit --porcelain)"
+result=$(git -C "$detached" stash-audit --drop-obsolete --yes 2>&1)
+_assert_contains "detached stashes are never dropped as obsolete" "no obsolete stashes found" "$result"
+_assert_eq "detached stashes remain" 2 "$(git -C "$detached" stash list | wc -l | tr -d ' ')"
+
+# A Git that cannot say whether the branch exists is no proof that it is gone.
+broken_git=$(_tmpdir)
+# shellcheck disable=SC2016 # The stub expands these.
+printf '#!/bin/sh\n[ "$1" != show-ref ] || exit 128\nexec "%s" "$@"\n' "$(command -v git)" >"$broken_git/git"
+chmod +x "$broken_git/git"
+git -C "$detached" switch -q -c gone
+printf 'three\n' >>"$detached/README.md"
+git -C "$detached" stash push -m gone-branch >/dev/null
+git -C "$detached" switch -q main
+git -C "$detached" branch -q -D gone
+_assert_contains "the branch is gone" "obsolete=true" "$(cd "$detached" && git-stash-audit)"
+_assert_eq "a failed lookup keeps the stash" "" \
+  "$(cd "$detached" && PATH="$broken_git:$PATH" git-stash-audit | grep 'obsolete=true')"
+
 outside=$(_tmpdir)
 result=$(git -C "$outside" stash-audit 2>&1 || true)
 _assert_contains "requires git repo" "not inside a git repository" "$result"

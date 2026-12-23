@@ -1053,7 +1053,12 @@ gt_pr_load() {
   GH_REPO="$GT_CURRENT_REPO_SPEC" GH_HOST="$GT_CURRENT_REPO_HOST" \
     gh auth status --hostname "$GT_CURRENT_REPO_HOST" >/dev/null 2>&1 || return 0
 
-  GT_PR_RECORDS=$(gt_pr_list_open_tsv 2>/dev/null || true)
+  # A listing that failed says nothing about which branches have a PR.
+  if ! GT_PR_RECORDS=$(gt_pr_list_open_tsv 2>/dev/null); then
+    GT_PR_RECORDS=""
+    gt_say "could not list pull requests; the report leaves them out"
+    return 0
+  fi
   GT_PR_AVAILABLE=true
 }
 

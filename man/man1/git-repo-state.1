@@ -33,6 +33,17 @@ GitHub reports its merge state
 .BR UNSTABLE ,
 which reads as pending.
 .PP
+.B pr: none
+means that GitHub knows no pull request for the branch, and
+.B pr: unknown
+that it gave no answer. The machine-readable formats say
+.BR found ,
+.BR none ,
+or
+.B unknown
+in
+.BR pr_lookup .
+.PP
 The repository identity lookup is cached for one hour under
 .B $XDG_CACHE_HOME/git-tools/repo-identity
 (or

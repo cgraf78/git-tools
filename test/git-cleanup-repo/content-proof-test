@@ -1,0 +1,1744 @@
+#!/usr/bin/env bash
+# Proof that a branch's content is on the base: squash, rebase, and exact-tree
+# matches, and the failures that must keep a branch.
+# shellcheck disable=SC2154 # common.sh sets the shared variables.
+
+set -uo pipefail
+
+# shellcheck source=test/git-cleanup-repo/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
+
+# A branch inventory that emits a valid prefix and then fails must abort before
+# any candidate is reported or local state is changed.
+partial_ref_repo=$(_clone_remote)
+git -C "$partial_ref_repo" branch aaa-partial
+partial_ref_bin=$(_tmpdir)
+partial_ref_real=$GIT_TOOLS_TEST_REAL_GIT
+_write_partial_ref_enumeration_failure_git "$partial_ref_bin"
+partial_ref_rc=0
+partial_ref_output=$(cd "$partial_ref_repo" &&
+  PATH="$partial_ref_bin:$PATH" \
+    GIT_PARTIAL_REF_REAL="$partial_ref_real" \
+    "$ROOT/bin/git-cleanup-repo" --base main 2>&1) || partial_ref_rc=$?
+_assert_eq "partial branch inventory fails cleanup" "2" "$partial_ref_rc"
+_assert_contains "partial branch inventory is diagnosed" \
+  "could not enumerate branches" "$partial_ref_output"
+_assert_eq "partial inventory preserves branch" "aaa-partial" \
+  "$(git -C "$partial_ref_repo" branch --format='%(refname:short)' --list aaa-partial)"
+
+# A complete-looking inventory with one malformed later record must also abort
+# before an earlier valid cleanup candidate is deleted.
+malformed_inventory_repo=$(_clone_remote)
+git -C "$malformed_inventory_repo" switch --quiet -c aaa-merged
+_commit_file "$malformed_inventory_repo" aaa.txt merged "add early merged branch"
+git -C "$malformed_inventory_repo" switch --quiet main
+git -C "$malformed_inventory_repo" merge --quiet --no-ff aaa-merged \
+  -m "merge early branch"
+git -C "$malformed_inventory_repo" branch zzz-malformed
+malformed_inventory_bin=$(_tmpdir)
+cat >"$malformed_inventory_bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == for-each-ref && "$*" == *"%(objectname)"* &&
+  "$*" == *"refs/heads"* ]]; then
+  "$GIT_MALFORMED_INVENTORY_REAL" "$@" |
+    awk -F '\t' 'BEGIN { OFS = "\t" }
+      $1 == "refs/heads/zzz-malformed" { $2 = "not-an-oid" }
+      { print }'
+  exit 0
+fi
+exec "$GIT_MALFORMED_INVENTORY_REAL" "$@"
+EOF
+chmod +x "$malformed_inventory_bin/git"
+malformed_inventory_rc=0
+malformed_inventory_output=$(cd "$malformed_inventory_repo" &&
+  PATH="$malformed_inventory_bin:$PATH" \
+    GIT_MALFORMED_INVENTORY_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main 2>&1) || malformed_inventory_rc=$?
+_assert_eq "malformed late inventory fails cleanup" "2" "$malformed_inventory_rc"
+_assert_contains "malformed late inventory is diagnosed" \
+  "invalid branch object ID in inventory" "$malformed_inventory_output"
+_assert_eq "malformed late inventory preserves earlier candidate" aaa-merged \
+  "$(git -C "$malformed_inventory_repo" branch --format='%(refname:short)' --list aaa-merged)"
+
+repo=$(_clone_remote)
+git -C "$repo" switch --quiet -c merged
+_commit_file "$repo" merged.txt merged "add merged"
+git -C "$repo" switch --quiet main
+git -C "$repo" merge --no-ff merged -m "merge merged" >/dev/null
+
+git -C "$repo" switch --quiet -c gone
+_commit_file "$repo" gone.txt gone "add gone"
+git -C "$repo" push -u origin gone >/dev/null 2>&1
+git -C "$repo" switch --quiet main
+git -C "$repo" push origin --delete gone >/dev/null 2>&1
+
+git -C "$repo" switch --quiet -c keep
+_commit_file "$repo" keep.txt keep "add keep"
+git -C "$repo" push -u origin keep >/dev/null 2>&1
+git -C "$repo" switch --quiet main
+
+git -C "$repo" switch --quiet -c local-only
+_commit_file "$repo" local-only.txt local "add local-only branch"
+git -C "$repo" switch --quiet main
+
+result=$(git -C "$repo" cleanup-repo 2>&1)
+_assert_contains "deletes exact merged branch" "deleting merged (merged)" "$result"
+_assert_contains "diagnoses a gone upstream without claiming it exists" \
+  "keeping gone; merge not proven; upstream is gone; --gone selects it for cleanup" \
+  "$result"
+_assert_contains "diagnoses an existing upstream" \
+  "keeping keep; merge not proven; upstream origin/keep still exists as of the last fetch" \
+  "$result"
+_assert_contains "diagnoses a branch without an upstream" \
+  "keeping local-only; merge not proven; no upstream is configured" "$result"
+_assert_contains "reports deletion summary" \
+  "deleted 1 local branch, skipped 3" "$result"
+_assert_not_contains "summary of an updated base reports no skip" \
+  "main not updated" "$result"
+expected="$(printf 'gone\nkeep\nlocal-only\nmain')"
+_assert_eq "default cleanup deletes merged branch" "$expected" "$(_branches "$repo")"
+result=$(git -C "$repo" cleanup-repo --gone 2>&1)
+_assert_contains "gone deletes removed-upstream branches" \
+  "deleting gone (upstream gone)" "$result"
+_assert_eq "gone mode deletes gone branch" \
+  "$(printf 'keep\nlocal-only\nmain')" "$(_branches "$repo")"
+
+# A gone upstream selects a branch only when it was the branch's own remote
+# branch. Each case below has unpushed work that only its local ref holds.
+other_gone_repo=$(_clone_remote)
+git -C "$other_gone_repo" switch --quiet -c base-of-feature
+_commit_file "$other_gone_repo" base.txt base "add base of feature"
+git -C "$other_gone_repo" push -u origin base-of-feature >/dev/null 2>&1
+git -C "$other_gone_repo" switch --quiet -c tracks-other
+_commit_file "$other_gone_repo" other.txt unpushed "add unpushed work"
+git -C "$other_gone_repo" branch --quiet --set-upstream-to=origin/base-of-feature
+git -C "$other_gone_repo" switch --quiet main
+git -C "$other_gone_repo" push origin --delete base-of-feature >/dev/null 2>&1
+git -C "$other_gone_repo" branch --quiet -D base-of-feature
+result=$(git -C "$other_gone_repo" cleanup-repo --gone 2>&1)
+_assert_contains "gone keeps a branch whose differently named upstream is gone" \
+  "keeping tracks-other; merge not proven; upstream origin/base-of-feature is gone, but it is not this branch's own remote branch" \
+  "$result"
+_assert_eq "gone preserves a branch tracking another gone branch" \
+  "$(printf 'main\ntracks-other')" "$(_branches "$other_gone_repo")"
+
+renamed_gone_repo=$(_clone_remote)
+git -C "$renamed_gone_repo" switch --quiet -c local-name
+_commit_file "$renamed_gone_repo" renamed.txt pushed "add renamed work"
+git -C "$renamed_gone_repo" push --quiet -u origin local-name:remote-name >/dev/null 2>&1
+git -C "$renamed_gone_repo" switch --quiet main
+git -C "$renamed_gone_repo" push origin --delete remote-name >/dev/null 2>&1
+result=$(git -C "$renamed_gone_repo" cleanup-repo --gone 2>&1)
+_assert_contains "gone keeps a branch whose renamed upstream is gone" \
+  "keeping local-name; merge not proven; upstream origin/remote-name is gone" \
+  "$result"
+_assert_eq "gone preserves a branch with a renamed gone upstream" \
+  "$(printf 'local-name\nmain')" "$(_branches "$renamed_gone_repo")"
+
+local_gone_repo=$(_clone_remote)
+git -C "$local_gone_repo" branch local-base
+git -C "$local_gone_repo" switch --quiet -c tracks-local
+_commit_file "$local_gone_repo" local.txt unpushed "add local-only work"
+git -C "$local_gone_repo" branch --quiet --set-upstream-to=local-base
+git -C "$local_gone_repo" switch --quiet main
+git -C "$local_gone_repo" branch --quiet -D local-base
+result=$(git -C "$local_gone_repo" cleanup-repo --gone 2>&1)
+_assert_contains "gone keeps a branch whose local upstream is gone" \
+  "keeping tracks-local; merge not proven; upstream local-base is gone" \
+  "$result"
+_assert_eq "gone preserves a branch tracking a deleted local branch" \
+  "$(printf 'main\ntracks-local')" "$(_branches "$local_gone_repo")"
+
+squash_repo=$(_clone_remote)
+git -C "$squash_repo" switch --quiet -c squashed
+_commit_file "$squash_repo" squashed.txt one "add squashed step 1"
+_commit_file "$squash_repo" squashed.txt two "edit squashed step 2"
+git -C "$squash_repo" switch --quiet main
+# Simulate a squash merge: the branch's net change applied as ONE new commit on
+# main with a different commit id, exactly what GitHub's squash merge produces.
+# The branch tip is not an ancestor of main, so only patch-id detection finds it.
+printf '%s\n' two >"$squash_repo/squashed.txt"
+git -C "$squash_repo" add squashed.txt
+git -C "$squash_repo" commit --quiet -m "squashed (#1)" >/dev/null
+result=$(git -C "$squash_repo" cleanup-repo 2>&1)
+_assert_contains "default deletes squash-merged branches" \
+  "deleting squashed (content-merged)" "$result"
+_assert_eq "squash-merged branch is deleted" "main" "$(_branches "$squash_repo")"
+
+# A stacked landing can bring a branch's complete tree to the base through
+# several mainline commits. Neither the squash detector (no single matching
+# transition) nor the replay detector (the first step never landed alone) can
+# prove it, but every byte of the branch is a mainline snapshot.
+tree_repo=$(_clone_remote)
+git -C "$tree_repo" switch --quiet -c stacked
+_commit_file "$tree_repo" a.txt one "stacked a draft"
+_commit_file "$tree_repo" a.txt two "stacked a final"
+_commit_file "$tree_repo" b.txt b "stacked b"
+git -C "$tree_repo" switch --quiet main
+_commit_file "$tree_repo" a.txt two "land a (#1)"
+_commit_file "$tree_repo" b.txt b "land b (#2)"
+git -C "$tree_repo" push --quiet origin main
+result=$(git -C "$tree_repo" cleanup-repo 2>&1)
+_assert_contains "deletes a branch whose whole tree landed on the base" \
+  "deleting stacked (tree-landed)" "$result"
+_assert_eq "tree-landed branch is deleted" main "$(_branches "$tree_repo")"
+
+# A branch that differs from every mainline snapshot by one byte is not proven.
+tree_near_repo=$(_clone_remote)
+git -C "$tree_near_repo" switch --quiet -c almost
+_commit_file "$tree_near_repo" a.txt one "almost a draft"
+_commit_file "$tree_near_repo" a.txt two "almost a final"
+_commit_file "$tree_near_repo" b.txt b "almost b"
+git -C "$tree_near_repo" switch --quiet main
+_commit_file "$tree_near_repo" a.txt two "land a (#1)"
+_commit_file "$tree_near_repo" b.txt c "land other b (#2)"
+git -C "$tree_near_repo" push --quiet origin main
+result=$(git -C "$tree_near_repo" cleanup-repo 2>&1)
+_assert_contains "keeps a branch whose tree never appeared on the base" \
+  "keeping almost; merge not proven" "$result"
+
+# A matching mainline snapshot proves nothing unless the branch changed
+# something and the match came after the branch point. Each of these branches
+# equals some mainline snapshot but landed nothing, so each is kept.
+tree_fp_repo=$(_clone_remote)
+_commit_file "$tree_fp_repo" c.txt c "add c"
+git -C "$tree_fp_repo" push --quiet origin main
+git -C "$tree_fp_repo" switch --quiet -c wip-empty
+git -C "$tree_fp_repo" commit --quiet --allow-empty -m "WIP: plan feature"
+git -C "$tree_fp_repo" switch --quiet main
+git -C "$tree_fp_repo" switch --quiet -c revert-c
+git -C "$tree_fp_repo" revert --no-edit HEAD >/dev/null
+git -C "$tree_fp_repo" switch --quiet main
+git -C "$tree_fp_repo" switch --quiet -c netzero
+_commit_file "$tree_fp_repo" s.txt secret "add s"
+git -C "$tree_fp_repo" rm --quiet s.txt
+git -C "$tree_fp_repo" commit --quiet -m "drop s for now"
+git -C "$tree_fp_repo" switch --quiet main
+git -C "$tree_fp_repo" switch --quiet --orphan empty-orphan
+git -C "$tree_fp_repo" commit --quiet --allow-empty -m "orphan start"
+git -C "$tree_fp_repo" switch --quiet main
+result=$(git -C "$tree_fp_repo" cleanup-repo 2>&1)
+for tree_fp_branch in wip-empty revert-c netzero empty-orphan; do
+  _assert_contains "keeps $tree_fp_branch, which matches a snapshot but landed nothing" \
+    "keeping $tree_fp_branch; merge not proven" "$result"
+done
+_assert_eq "branches that landed nothing all remain" \
+  "$(printf 'empty-orphan\nmain\nnetzero\nrevert-c\nwip-empty')" \
+  "$(_branches "$tree_fp_repo")"
+
+# Dry-run classification is read-only and cannot depend on author identity or
+# writable object storage.
+readonly_repo=$(_clone_remote)
+git -C "$readonly_repo" switch --quiet -c readonly-squash
+_commit_file "$readonly_repo" readonly.txt one "readonly step 1"
+_commit_file "$readonly_repo" readonly.txt two "readonly step 2"
+git -C "$readonly_repo" switch --quiet main
+# An unrelated mainline commit before the squash keeps the squash's exact
+# delta but gives it a tree the branch never had, so only the content proof
+# can prove this branch; the failure-injection cases below depend on that.
+_commit_file "$readonly_repo" unrelated.txt unrelated "unrelated mainline work"
+printf '%s\n' two >"$readonly_repo/readonly.txt"
+git -C "$readonly_repo" add readonly.txt
+git -C "$readonly_repo" commit --quiet -m "squash readonly branch"
+
+readonly_object_dir=$(_tmpdir)
+chmod 500 "$readonly_object_dir"
+source_object_dir=$(git -C "$readonly_repo" rev-parse --absolute-git-dir)/objects
+readonly_result=$(
+  GIT_OBJECT_DIRECTORY="$readonly_object_dir" \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$source_object_dir" \
+    git -C "$readonly_repo" cleanup-repo --base main --dry-run 2>&1
+)
+chmod 700 "$readonly_object_dir"
+_assert_contains "cleanup dry-run works with read-only object storage" \
+  "would delete readonly-squash at " "$readonly_result"
+
+objects_before=$(_object_ids "$readonly_repo")
+result=$(CDPATH=. git -C "$readonly_repo" cleanup-repo --base main --dry-run 2>&1)
+objects_after=$(_object_ids "$readonly_repo")
+readonly_remote_main_oid=$(git -C "$readonly_repo" ls-remote origin \
+  refs/heads/main | awk '{ print $1 }')
+_assert_contains "cleanup dry-run reports squash candidate" \
+  "would delete readonly-squash at " "$result"
+_assert_contains "ahead dry run pins exact remote OID" \
+  "git merge --quiet --ff-only --no-overwrite-ignore $readonly_remote_main_oid" "$result"
+_assert_eq "cleanup dry-run creates no Git objects" "$objects_before" "$objects_after"
+readonly_main_oid=$(git -C "$readonly_repo" rev-parse refs/heads/main)
+readonly_squash_oid=$(git -C "$readonly_repo" rev-parse refs/heads/readonly-squash)
+git -C "$readonly_repo" cleanup-repo --base main >/dev/null 2>&1
+_assert_eq "ahead real run preserves the preflighted local base" \
+  "$readonly_main_oid" "$(git -C "$readonly_repo" rev-parse refs/heads/main)"
+_assert_eq "ahead real run deletes the squash-merged branch" "" \
+  "$(git -C "$readonly_repo" branch --list readonly-squash)"
+git -C "$readonly_repo" branch readonly-squash "$readonly_squash_oid"
+
+identity_name=$(git -C "$readonly_repo" config user.name)
+identity_email=$(git -C "$readonly_repo" config user.email)
+git -C "$readonly_repo" config --unset user.name
+git -C "$readonly_repo" config --unset user.email
+identity_result=$(git -C "$readonly_repo" cleanup-repo --base main --dry-run 2>&1)
+_assert_contains "cleanup classifies squash merge without commit identity" \
+  "would delete readonly-squash at " "$identity_result"
+git -C "$readonly_repo" config user.name "$identity_name"
+git -C "$readonly_repo" config user.email "$identity_email"
+
+# Dry-run must not refresh the index stat cache or mutate any repository or
+# worktree metadata. A content-clean file with deliberately stale timestamps
+# makes an ordinary locking `git status` rewrite the index.
+metadata_repo=$(_clone_remote)
+metadata_git_dir=$(git -C "$metadata_repo" rev-parse --absolute-git-dir)
+touch -t 200001010101 "$metadata_repo/README.md"
+printf 'preserved FETCH_HEAD sentinel\n' >"$metadata_git_dir/FETCH_HEAD"
+metadata_index_before=$(_file_fingerprint "$metadata_git_dir/index")
+metadata_refs_before=$(_refs_snapshot "$metadata_git_dir")
+metadata_config_before=$(_file_fingerprint "$metadata_git_dir/config")
+metadata_fetch_before=$(_file_fingerprint "$metadata_git_dir/FETCH_HEAD")
+metadata_objects_before=$(_object_ids "$metadata_repo")
+metadata_worktree_before=$(_worktree_snapshot "$metadata_repo")
+git -C "$metadata_repo" cleanup-repo --base main --dry-run >/dev/null 2>&1
+_assert_eq "dry run preserves index bytes and metadata" \
+  "$metadata_index_before" "$(_file_fingerprint "$metadata_git_dir/index")"
+_assert_eq "dry run preserves every ref" \
+  "$metadata_refs_before" "$(_refs_snapshot "$metadata_git_dir")"
+_assert_eq "dry run preserves config" \
+  "$metadata_config_before" "$(_file_fingerprint "$metadata_git_dir/config")"
+_assert_eq "dry run preserves FETCH_HEAD" \
+  "$metadata_fetch_before" "$(_file_fingerprint "$metadata_git_dir/FETCH_HEAD")"
+_assert_eq "dry run preserves permanent objects" \
+  "$metadata_objects_before" "$(_object_ids "$metadata_repo")"
+_assert_eq "dry run preserves worktree bytes and metadata" \
+  "$metadata_worktree_before" "$(_worktree_snapshot "$metadata_repo")"
+
+# Branch/tag collisions must not redirect the base or change emitted branch
+# names. The base itself is never a cleanup candidate.
+collision_repo=$(_clone_remote)
+git -C "$collision_repo" tag main
+git -C "$collision_repo" switch --quiet -c feature
+_commit_file "$collision_repo" collision.txt feature feature
+git -C "$collision_repo" tag feature
+git -C "$collision_repo" symbolic-ref HEAD refs/heads/main
+git -C "$collision_repo" reset --quiet --hard refs/heads/main
+git -C "$collision_repo" merge --quiet --no-ff refs/heads/feature -m \
+  "merge collision feature" >/dev/null
+collision_result=$(git -C "$collision_repo" cleanup-repo --base main 2>&1)
+_assert_contains "collision cleanup deletes genuinely merged feature" \
+  "deleting feature (merged)" "$collision_result"
+_assert_not_contains "collision cleanup never reports the base branch" \
+  "deleting main " "$collision_result"
+_assert_not_contains "collision cleanup never leaks disambiguated ref spelling" \
+  "deleting heads/" "$collision_result"
+_assert_eq "collision cleanup deletes only the exact feature ref" \
+  "main" "$(_branches "$collision_repo")"
+
+invalid_base_rc=0
+invalid_base_output=$(git -C "$collision_repo" cleanup-repo \
+  --base 'main^{commit}' 2>&1) || invalid_base_rc=$?
+_assert_eq "cleanup rejects revision syntax as a branch name" "2" "$invalid_base_rc"
+_assert_contains "cleanup diagnoses an invalid base branch name" \
+  "invalid base branch name" "$invalid_base_output"
+
+# Remote lookup output must be one native object ID. Reject malformed output
+# before attempting any fetch or changing the current branch.
+remote_oid_repo=$(_clone_remote)
+git -C "$remote_oid_repo" switch --quiet -c oid-runner
+remote_oid_bin=$(_tmpdir)
+remote_oid_log=$(_tmpdir)/fetch-invocations
+cat >"$remote_oid_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == ls-remote ]]; then
+  printf 'a\trefs/heads/main\n'
+  exit 0
+fi
+if [[ "${1:-}" == fetch ]]; then
+  printf '%s\n' "$*" >>"$GIT_REMOTE_OID_LOG"
+fi
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$remote_oid_bin/git"
+remote_oid_rc=0
+remote_oid_output=$(cd "$remote_oid_repo" &&
+  PATH="$remote_oid_bin:$PATH" \
+    GIT_REMOTE_OID_LOG="$remote_oid_log" \
+    "$ROOT/bin/git-cleanup-repo" --base main 2>&1) || remote_oid_rc=$?
+_assert_eq "malformed remote OID fails cleanup" "2" "$remote_oid_rc"
+_assert_contains "malformed remote OID is diagnosed" \
+  "remote base lookup returned an invalid object ID" "$remote_oid_output"
+_assert_eq "malformed remote OID fails before fetch" "" \
+  "$(if [[ -e "$remote_oid_log" ]]; then printf invoked; fi)"
+_assert_eq "malformed remote OID leaves current branch unchanged" oid-runner \
+  "$(git -C "$remote_oid_repo" branch --show-current)"
+
+# An exact-ref fetch failure is also fatal before checkout. Record the complete
+# invocation to prove the source is fully qualified and tags/FETCH_HEAD are off.
+fetch_failure_repo=$(_clone_remote)
+fetch_failure_main=$(git -C "$fetch_failure_repo" rev-parse refs/heads/main)
+fetch_failure_url=$(git -C "$fetch_failure_repo" remote get-url origin)
+git -C "$fetch_failure_repo" switch --quiet -c fetch-runner
+fetch_failure_bin=$(_tmpdir)
+fetch_failure_log=$(_tmpdir)/fetch-invocations
+cat >"$fetch_failure_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == fetch ]]; then
+  printf '%s\n' "$*" >>"$GIT_EXACT_FETCH_LOG"
+  exit 88
+fi
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$fetch_failure_bin/git"
+fetch_failure_rc=0
+fetch_failure_output=$(cd "$fetch_failure_repo" &&
+  PATH="$fetch_failure_bin:$PATH" \
+    GIT_EXACT_FETCH_LOG="$fetch_failure_log" \
+    "$ROOT/bin/git-cleanup-repo" --base main 2>&1) || fetch_failure_rc=$?
+_assert_eq "exact remote fetch failure aborts cleanup" "3" "$fetch_failure_rc"
+_assert_contains "exact remote fetch failure is diagnosed" \
+  "could not fetch exact remote base" "$fetch_failure_output"
+_assert_not_contains "fetch failure diagnostics omit the captured endpoint" \
+  "$fetch_failure_url" "$fetch_failure_output"
+_assert_contains "fetch uses exact head without tags or FETCH_HEAD" \
+  "fetch --quiet --no-tags --no-write-fetch-head --no-auto-gc --no-recurse-submodules -- $fetch_failure_url refs/heads/main" \
+  "$(<"$fetch_failure_log")"
+_assert_eq "fetch failure leaves current branch unchanged" fetch-runner \
+  "$(git -C "$fetch_failure_repo" branch --show-current)"
+_assert_eq "fetch failure leaves local base unchanged" "$fetch_failure_main" \
+  "$(git -C "$fetch_failure_repo" rev-parse refs/heads/main)"
+
+# A dry run with no local base must select the exact remote branch even when a
+# same-named remote tag and a configured fetch mapping point elsewhere.
+remote_collision_repo=$(_clone_remote)
+git -C "$remote_collision_repo" switch --quiet -c remote-merged
+_commit_file "$remote_collision_repo" remote.txt merged "add remote merge"
+git -C "$remote_collision_repo" switch --quiet main
+git -C "$remote_collision_repo" merge --quiet --no-ff remote-merged \
+  -m "merge remote feature"
+git -C "$remote_collision_repo" push origin main >/dev/null 2>&1
+remote_main_oid=$(git -C "$remote_collision_repo" ls-remote origin \
+  refs/heads/main | awk '{ print $1 }')
+git -C "$remote_collision_repo" switch --quiet -c tag-target
+_commit_file "$remote_collision_repo" tag-target.txt tag "tag target"
+git -C "$remote_collision_repo" tag main
+git -C "$remote_collision_repo" push origin \
+  tag-target:refs/heads/release refs/tags/main >/dev/null 2>&1
+tag_target_oid=$(git -C "$remote_collision_repo" rev-parse refs/tags/main)
+git -C "$remote_collision_repo" config --unset-all remote.origin.fetch
+git -C "$remote_collision_repo" config --add remote.origin.fetch \
+  '+refs/heads/release:refs/remotes/origin/main'
+git -C "$remote_collision_repo" fetch --quiet --no-tags origin
+git -C "$remote_collision_repo" switch --quiet -c runner
+git -C "$remote_collision_repo" branch -D main tag-target >/dev/null
+git -C "$remote_collision_repo" tag -d main >/dev/null
+remote_dry_result=$(git -C "$remote_collision_repo" cleanup-repo \
+  --base main --dry-run 2>&1)
+_assert_contains "remote-only dry run uses exact remote base" \
+  "would delete remote-merged at " "$remote_dry_result"
+_assert_contains "remote-only dry run pins the exact remote branch OID" \
+  "git merge --quiet --ff-only --no-overwrite-ignore $remote_main_oid" "$remote_dry_result"
+_assert_eq "remote-only dry run does not create a local base" "" \
+  "$(git -C "$remote_collision_repo" branch --list main)"
+git -C "$remote_collision_repo" cleanup-repo --base main >/dev/null 2>&1
+_assert_eq "remote base creation ignores refspec and tag collisions" "$remote_main_oid" \
+  "$(git -C "$remote_collision_repo" rev-parse refs/heads/main)"
+_assert_eq "created base records the selected remote" origin \
+  "$(git -C "$remote_collision_repo" config branch.main.remote)"
+_assert_eq "created base tracks the exact remote head" refs/heads/main \
+  "$(git -C "$remote_collision_repo" config branch.main.merge)"
+_assert_eq "selected-base fetch does not import the colliding tag" "" \
+  "$(git -C "$remote_collision_repo" tag --list main)"
+if [[ "$remote_main_oid" == "$tag_target_oid" ]]; then
+  _fail "remote collision fixture uses distinct objects"
+else
+  _pass "remote collision fixture uses distinct objects"
+fi
+
+# Capture must count configured records without command substitution stripping
+# a trailing empty URL and turning two records into one usable-looking value.
+multiple_url_repo=$(_clone_remote)
+git -C "$multiple_url_repo" config --add remote.origin.url ""
+multiple_url_rc=0
+multiple_url_output=$(git -C "$multiple_url_repo" cleanup-repo \
+  --base main --dry-run 2>&1) || multiple_url_rc=$?
+_assert_eq "multiple configured remote URLs are rejected" "2" "$multiple_url_rc"
+_assert_contains "multiple configured remote URLs are diagnosed" \
+  "could not resolve one fetch endpoint for remote: origin" "$multiple_url_output"
+
+# An option-shaped configured endpoint is still an endpoint, not a Git option.
+option_url_repo=$(_clone_remote)
+option_url_bin=$(_tmpdir)
+option_url_program="$option_url_bin/upload-pack"
+option_url_log=$(_tmpdir)/upload-pack-invocations
+cat >"$option_url_program" <<'EOF'
+#!/usr/bin/env bash
+printf 'invoked\n' >>"$GIT_OPTION_URL_LOG"
+exit 88
+EOF
+chmod +x "$option_url_program"
+git -C "$option_url_repo" config remote.origin.url \
+  "--upload-pack=$option_url_program"
+option_url_rc=0
+option_url_output=$(cd "$option_url_repo" &&
+  GIT_OPTION_URL_LOG="$option_url_log" \
+    "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1) || option_url_rc=$?
+_assert_eq "option-shaped remote URL is rejected as an endpoint" "3" "$option_url_rc"
+_assert_contains "option-shaped remote URL failure is diagnosed" \
+  "could not inspect remote base branch: origin/main" "$option_url_output"
+_assert_eq "option-shaped remote URL never invokes an upload-pack program" "" \
+  "$(if [[ -e "$option_url_log" ]]; then printf invoked; fi)"
+
+# The raw configured endpoint must be reused so each Git operation applies its
+# URL rewrite once and never reaches a chained second endpoint.
+rewrite_first_remote=$(_tmpdir)
+rewrite_first_publisher=$(_tmpdir)
+git init --quiet --bare --initial-branch=main "$rewrite_first_remote"
+_git_init "$rewrite_first_publisher"
+_commit_file "$rewrite_first_publisher" endpoint.txt first "first endpoint"
+git -C "$rewrite_first_publisher" remote add origin "$rewrite_first_remote"
+git -C "$rewrite_first_publisher" push --quiet -u origin main
+rewrite_first_oid=$(git -C "$rewrite_first_publisher" rev-parse refs/heads/main)
+
+rewrite_second_remote=$(_tmpdir)
+rewrite_second_publisher=$(_tmpdir)
+git init --quiet --bare --initial-branch=main "$rewrite_second_remote"
+_git_init "$rewrite_second_publisher"
+_commit_file "$rewrite_second_publisher" endpoint.txt second "second endpoint"
+git -C "$rewrite_second_publisher" remote add origin "$rewrite_second_remote"
+git -C "$rewrite_second_publisher" push --quiet -u origin main
+rewrite_second_oid=$(git -C "$rewrite_second_publisher" rev-parse refs/heads/main)
+
+rewrite_repo=$(_tmpdir)
+_git_init "$rewrite_repo"
+_commit_file "$rewrite_repo" local.txt local "local runner"
+git -C "$rewrite_repo" branch --move runner
+git -C "$rewrite_repo" remote add origin https://rewrite.test/example/repo.git
+git -C "$rewrite_repo" config \
+  "url.file://$rewrite_first_remote.insteadOf" \
+  https://rewrite.test/example/repo.git
+git -C "$rewrite_repo" config \
+  "url.file://$rewrite_second_remote.insteadOf" \
+  "file://$rewrite_first_remote"
+rewrite_rc=0
+rewrite_output=$(git -C "$rewrite_repo" cleanup-repo \
+  --base main --dry-run 2>&1) || rewrite_rc=$?
+_assert_eq "chained rewrite dry run succeeds through first endpoint" "0" "$rewrite_rc"
+_assert_contains "chained rewrite lookup and fetch pin the first endpoint" \
+  "git merge --quiet --ff-only --no-overwrite-ignore $rewrite_first_oid" "$rewrite_output"
+_assert_not_contains "chained rewrite never reaches the second endpoint" \
+  "$rewrite_second_oid" "$rewrite_output"
+
+# Exact endpoint selection also works when the configured fetch mapping omits
+# the requested branch and no corresponding remote-tracking ref exists.
+excluded_refspec_repo=$(_clone_remote)
+git -C "$excluded_refspec_repo" switch --quiet -c excluded-merged
+_commit_file "$excluded_refspec_repo" excluded.txt merged "add excluded merge"
+git -C "$excluded_refspec_repo" switch --quiet main
+git -C "$excluded_refspec_repo" merge --quiet --no-ff excluded-merged \
+  -m "merge excluded feature"
+git -C "$excluded_refspec_repo" push origin main >/dev/null 2>&1
+excluded_main_oid=$(git -C "$excluded_refspec_repo" ls-remote origin \
+  refs/heads/main | awk '{ print $1 }')
+git -C "$excluded_refspec_repo" config --unset-all remote.origin.fetch
+git -C "$excluded_refspec_repo" config --add remote.origin.fetch \
+  '+refs/heads/release:refs/remotes/origin/release'
+git -C "$excluded_refspec_repo" update-ref -d refs/remotes/origin/main
+git -C "$excluded_refspec_repo" switch --quiet -c excluded-runner
+git -C "$excluded_refspec_repo" branch -D main >/dev/null
+excluded_dry_result=$(git -C "$excluded_refspec_repo" cleanup-repo \
+  --base main --dry-run 2>&1)
+_assert_contains "excluded refspec dry run uses real remote main" \
+  "would delete excluded-merged at " "$excluded_dry_result"
+git -C "$excluded_refspec_repo" cleanup-repo --base main >/dev/null 2>&1
+_assert_eq "excluded refspec real run creates exact remote main" \
+  "$excluded_main_oid" \
+  "$(git -C "$excluded_refspec_repo" rev-parse refs/heads/main)"
+
+# Configured fetch destinations are untrusted. In particular, pruning a remote
+# whose wildcard destination is refs/heads would delete local-only branches.
+# Exact base fetching must not execute that refspec or prune any destination.
+malicious_refspec_repo=$(_clone_remote)
+git -C "$malicious_refspec_repo" switch --quiet -c local-only
+_commit_file "$malicious_refspec_repo" local-only.txt local "add local-only work"
+git -C "$malicious_refspec_repo" switch --quiet main
+git -C "$malicious_refspec_repo" branch linked-local
+malicious_link_parent=$(_tmpdir)
+malicious_linked="$malicious_link_parent/worktree"
+git -C "$malicious_refspec_repo" worktree add --quiet \
+  "$malicious_linked" linked-local
+printf '%s\n' linked >"$malicious_linked/linked.txt"
+git -C "$malicious_linked" add linked.txt
+git -C "$malicious_linked" commit --quiet -m "add linked local work"
+git -C "$malicious_refspec_repo" config --unset-all remote.origin.fetch
+git -C "$malicious_refspec_repo" config --add remote.origin.fetch \
+  '+refs/heads/*:refs/heads/*'
+malicious_git_dir=$(git -C "$malicious_refspec_repo" rev-parse --absolute-git-dir)
+malicious_refs_before=$(_refs_bytes_snapshot "$malicious_git_dir")
+malicious_config_before=$(_file_fingerprint "$malicious_git_dir/config")
+malicious_main_before=$(_worktree_bytes_snapshot "$malicious_refspec_repo")
+malicious_linked_before=$(_worktree_bytes_snapshot "$malicious_linked")
+malicious_rc=0
+git -C "$malicious_refspec_repo" cleanup-repo --base main \
+  >/dev/null 2>&1 || malicious_rc=$?
+_assert_eq "malicious refspec cleanup succeeds conservatively" "0" "$malicious_rc"
+_assert_eq "malicious refspec preserves every local ref" \
+  "$malicious_refs_before" "$(_refs_bytes_snapshot "$malicious_git_dir")"
+_assert_eq "malicious refspec preserves config" \
+  "$malicious_config_before" "$(_file_fingerprint "$malicious_git_dir/config")"
+_assert_eq "malicious refspec preserves main worktree" \
+  "$malicious_main_before" "$(_worktree_bytes_snapshot "$malicious_refspec_repo")"
+_assert_eq "malicious refspec preserves linked worktree" \
+  "$malicious_linked_before" "$(_worktree_bytes_snapshot "$malicious_linked")"
+
+# A behind local base is preflighted against the pinned remote OID. Dry-run and
+# real execution must describe and merge that identical object.
+behind_base_repo=$(_clone_remote)
+behind_old_oid=$(git -C "$behind_base_repo" rev-parse refs/heads/main)
+git -C "$behind_base_repo" switch --quiet -c behind-merged
+_commit_file "$behind_base_repo" behind.txt merged "add behind merge"
+git -C "$behind_base_repo" switch --quiet main
+git -C "$behind_base_repo" merge --quiet --no-ff behind-merged \
+  -m "merge behind feature"
+git -C "$behind_base_repo" push origin main >/dev/null 2>&1
+behind_remote_oid=$(git -C "$behind_base_repo" ls-remote origin \
+  refs/heads/main | awk '{ print $1 }')
+git -C "$behind_base_repo" reset --quiet --hard "$behind_old_oid"
+git -C "$behind_base_repo" switch --quiet -c behind-runner "$behind_old_oid"
+behind_dry_result=$(git -C "$behind_base_repo" cleanup-repo \
+  --base main --dry-run 2>&1)
+_assert_contains "behind dry run classifies against pinned remote base" \
+  "would delete behind-merged at " "$behind_dry_result"
+_assert_contains "behind dry run prints pinned ff-only merge" \
+  "git merge --quiet --ff-only --no-overwrite-ignore $behind_remote_oid" "$behind_dry_result"
+git -C "$behind_base_repo" cleanup-repo --base main >/dev/null 2>&1
+_assert_eq "behind real run merges the dry-run OID" "$behind_remote_oid" \
+  "$(git -C "$behind_base_repo" rev-parse refs/heads/main)"
+
+# When the pinned remote commit is not in local object storage, dry-run fetches
+# it into an isolated object directory and removes that directory on exit.
+isolated_dry_repo=$(_clone_remote)
+isolated_remote=$(git -C "$isolated_dry_repo" remote get-url origin)
+isolated_publisher=$(_tmpdir)
+git clone --quiet "$isolated_remote" "$isolated_publisher"
+git -C "$isolated_publisher" config user.email test@test.com
+git -C "$isolated_publisher" config user.name Test
+git -C "$isolated_publisher" config core.hooksPath /dev/null
+_commit_file "$isolated_publisher" remote-only.txt remote \
+  "advance unseen remote base"
+git -C "$isolated_publisher" push --quiet origin main
+isolated_remote_oid=$(git -C "$isolated_publisher" rev-parse refs/heads/main)
+git -C "$isolated_dry_repo" switch --quiet -c isolated-runner
+isolated_tmp=$(_tmpdir)
+isolated_objects_before=$(_object_ids "$isolated_dry_repo")
+_assert_eq "isolated dry-run TMPDIR starts without artifacts" "" \
+  "$(_tool_artifacts "$isolated_tmp")"
+isolated_dry_output=$(TMPDIR="$isolated_tmp" \
+  git -C "$isolated_dry_repo" cleanup-repo --base main --dry-run 2>&1)
+isolated_objects_after=$(_object_ids "$isolated_dry_repo")
+_assert_contains "isolated dry run pins unseen remote OID" \
+  "git merge --quiet --ff-only --no-overwrite-ignore $isolated_remote_oid" "$isolated_dry_output"
+_assert_eq "isolated dry run does not import objects" \
+  "$isolated_objects_before" "$isolated_objects_after"
+_assert_eq "isolated dry run removes object-store artifacts" "" \
+  "$(_tool_artifacts "$isolated_tmp")"
+
+# An unseen base in a shallow clone exercises object transfer while proving the
+# isolated dry run leaves every persistent repository surface byte-for-byte
+# unchanged, including the shallow boundary.
+shallow_seed=$(_clone_remote)
+shallow_remote=$(git -C "$shallow_seed" remote get-url origin)
+shallow_client=$(_tmpdir)
+rm -rf "$shallow_client"
+git clone --quiet --depth=1 "file://$shallow_remote" "$shallow_client"
+shallow_publisher=$(_tmpdir)
+git clone --quiet "$shallow_remote" "$shallow_publisher"
+git -C "$shallow_publisher" config user.email test@test.com
+git -C "$shallow_publisher" config user.name Test
+git -C "$shallow_publisher" config core.hooksPath /dev/null
+_commit_file "$shallow_publisher" shallow.txt remote "advance shallow base"
+git -C "$shallow_publisher" push --quiet origin main
+shallow_remote_oid=$(git -C "$shallow_publisher" rev-parse refs/heads/main)
+shallow_git_dir=$(git -C "$shallow_client" rev-parse --absolute-git-dir)
+printf 'preserved shallow FETCH_HEAD sentinel\n' >"$shallow_git_dir/FETCH_HEAD"
+shallow_index_before=$(_file_fingerprint "$shallow_git_dir/index")
+shallow_refs_before=$(_refs_snapshot "$shallow_git_dir")
+shallow_config_before=$(_file_fingerprint "$shallow_git_dir/config")
+shallow_fetch_before=$(_file_fingerprint "$shallow_git_dir/FETCH_HEAD")
+shallow_boundary_before=$(_file_fingerprint "$shallow_git_dir/shallow")
+shallow_objects_before=$(_object_ids "$shallow_client")
+shallow_worktree_before=$(_worktree_snapshot "$shallow_client")
+shallow_rc=0
+shallow_output=$(git -C "$shallow_client" cleanup-repo \
+  --base main --dry-run 2>&1) || shallow_rc=$?
+_assert_eq "shallow unseen-base dry run succeeds" "0" "$shallow_rc"
+_assert_contains "shallow dry run pins unseen remote OID" \
+  "git merge --quiet --ff-only --no-overwrite-ignore $shallow_remote_oid" "$shallow_output"
+_assert_eq "shallow dry run preserves index" \
+  "$shallow_index_before" "$(_file_fingerprint "$shallow_git_dir/index")"
+_assert_eq "shallow dry run preserves refs and worktree metadata" \
+  "$shallow_refs_before" "$(_refs_snapshot "$shallow_git_dir")"
+_assert_eq "shallow dry run preserves config" \
+  "$shallow_config_before" "$(_file_fingerprint "$shallow_git_dir/config")"
+_assert_eq "shallow dry run preserves FETCH_HEAD" \
+  "$shallow_fetch_before" "$(_file_fingerprint "$shallow_git_dir/FETCH_HEAD")"
+_assert_eq "shallow dry run preserves shallow boundary" \
+  "$shallow_boundary_before" "$(_file_fingerprint "$shallow_git_dir/shallow")"
+_assert_eq "shallow dry run preserves permanent objects" \
+  "$shallow_objects_before" "$(_object_ids "$shallow_client")"
+_assert_eq "shallow dry run preserves worktree" \
+  "$shallow_worktree_before" "$(_worktree_snapshot "$shallow_client")"
+
+# Git 2.29 predates rev-parse --path-format. The isolated-object path must remain
+# usable at the documented baseline.
+legacy_git_bin=$(_tmpdir)
+legacy_git_real=$GIT_TOOLS_TEST_REAL_GIT
+cat >"$legacy_git_bin/git" <<'EOF'
+#!/usr/bin/env bash
+for argument in "$@"; do
+  case "$argument" in
+    --path-format | --path-format=*) exit 88 ;;
+  esac
+done
+exec "$GIT_LEGACY_REAL" "$@"
+EOF
+chmod +x "$legacy_git_bin/git"
+legacy_git_rc=0
+legacy_git_output=$(cd "$isolated_dry_repo" &&
+  PATH="$legacy_git_bin:$PATH" GIT_LEGACY_REAL="$legacy_git_real" \
+    "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1) ||
+  legacy_git_rc=$?
+_assert_eq "Git 2.29-compatible dry run avoids rev-parse path-format" \
+  "0" "$legacy_git_rc"
+_assert_contains "Git 2.29-compatible dry run still pins unseen remote OID" \
+  "git merge --quiet --ff-only --no-overwrite-ignore $isolated_remote_oid" "$legacy_git_output"
+
+# Fetch can run configured automatic maintenance even when its object writes are
+# isolated. A dry run must suppress that secondary mutation path so maintenance
+# cannot prune persistent repository metadata.
+maintenance_worktree=$(_tmpdir)
+rm -rf "$maintenance_worktree"
+git -C "$isolated_dry_repo" worktree add --quiet \
+  -b maintenance-stale "$maintenance_worktree" refs/heads/main
+maintenance_metadata=$(git -C "$maintenance_worktree" rev-parse --absolute-git-dir)
+rm -rf "$maintenance_worktree"
+touch -t 200001010101 "$maintenance_metadata/gitdir" "$maintenance_metadata"
+_commit_file "$isolated_publisher" maintenance.txt remote \
+  "advance base before maintenance dry run"
+git -C "$isolated_publisher" push --quiet origin main
+git -C "$isolated_dry_repo" config maintenance.worktree-prune.enabled true
+git -C "$isolated_dry_repo" config maintenance.worktree-prune.auto 1
+git -C "$isolated_dry_repo" config maintenance.autoDetach false
+git -C "$isolated_dry_repo" config gc.worktreePruneExpire now
+maintenance_dry_rc=0
+TMPDIR="$isolated_tmp" git -C "$isolated_dry_repo" cleanup-repo \
+  --base main --dry-run >/dev/null 2>&1 || maintenance_dry_rc=$?
+_assert_eq "configured maintenance dry run succeeds" "0" "$maintenance_dry_rc"
+_assert_eq "dry run preserves stale linked-worktree metadata" "present" \
+  "$(if [[ -d "$maintenance_metadata" ]]; then printf present; else printf absent; fi)"
+
+# Configured submodule recursion is another persistent fetch side effect. When
+# both the superproject and one of its submodules advance remotely, dry-run must
+# not import the unseen submodule object into the submodule's real object store.
+submodule_remote=$(_tmpdir)
+submodule_publisher=$(_tmpdir)
+git init --quiet --bare --initial-branch=main "$submodule_remote"
+_git_init "$submodule_publisher"
+_commit_file "$submodule_publisher" data.txt v1 "submodule v1"
+git -C "$submodule_publisher" remote add origin "$submodule_remote"
+git -C "$submodule_publisher" push --quiet -u origin main
+
+super_remote=$(_tmpdir)
+super_publisher=$(_tmpdir)
+git init --quiet --bare --initial-branch=main "$super_remote"
+_git_init "$super_publisher"
+git -c protocol.file.allow=always -C "$super_publisher" submodule add \
+  --quiet "$submodule_remote" sub
+git -C "$super_publisher" commit --quiet -m "superproject v1"
+git -C "$super_publisher" remote add origin "$super_remote"
+git -C "$super_publisher" push --quiet -u origin main
+
+submodule_client=$(_tmpdir)
+rm -rf "$submodule_client"
+git -c protocol.file.allow=always clone --quiet --recurse-submodules \
+  "$super_remote" "$submodule_client"
+_commit_file "$submodule_publisher" data.txt v2 "submodule v2"
+git -C "$submodule_publisher" push --quiet origin main
+git -c protocol.file.allow=always -C "$super_publisher/sub" fetch --quiet origin
+git -C "$super_publisher/sub" checkout --quiet refs/remotes/origin/main
+git -C "$super_publisher" add sub
+git -C "$super_publisher" commit --quiet -m "superproject v2"
+git -C "$super_publisher" push --quiet origin main
+unseen_submodule_oid=$(git -C "$submodule_publisher" rev-parse refs/heads/main)
+submodule_before=absent
+git -C "$submodule_client/sub" cat-file \
+  -e "$unseen_submodule_oid^{commit}" 2>/dev/null && submodule_before=present
+_assert_eq "submodule commit starts unseen" "absent" "$submodule_before"
+git -C "$submodule_client" config fetch.recurseSubmodules on-demand
+submodule_dry_rc=0
+GIT_ALLOW_PROTOCOL=file TMPDIR="$isolated_tmp" \
+  git -C "$submodule_client" cleanup-repo --base main --dry-run \
+  >/dev/null 2>&1 || submodule_dry_rc=$?
+submodule_after=absent
+git -C "$submodule_client/sub" cat-file \
+  -e "$unseen_submodule_oid^{commit}" 2>/dev/null && submodule_after=present
+_assert_eq "configured recursive-fetch dry run succeeds" "0" "$submodule_dry_rc"
+_assert_eq "dry run does not import unseen submodule objects" \
+  "absent" "$submodule_after"
+
+# A dry run cannot classify against an invented result when the real ff-only
+# pull would reject divergent local and remote base histories.
+diverged_base_repo=$(_clone_remote)
+git -C "$diverged_base_repo" switch --quiet -c remote-update \
+  refs/remotes/origin/main
+_commit_file "$diverged_base_repo" remote-base.txt remote "advance remote base"
+git -C "$diverged_base_repo" push origin remote-update:main >/dev/null 2>&1
+git -C "$diverged_base_repo" switch --quiet main
+_commit_file "$diverged_base_repo" local-base.txt local "diverge local base"
+git -C "$diverged_base_repo" switch --quiet -c diverged-runner
+diverged_base_rc=0
+diverged_base_output=$(git -C "$diverged_base_repo" cleanup-repo \
+  --base main --dry-run 2>&1) || diverged_base_rc=$?
+_assert_eq "divergent dry-run base fails closed" "2" "$diverged_base_rc"
+_assert_contains "divergent dry-run base is diagnosed" \
+  "local base cannot be fast-forwarded to origin/main" "$diverged_base_output"
+diverged_main_oid=$(git -C "$diverged_base_repo" rev-parse refs/heads/main)
+diverged_real_rc=0
+diverged_real_output=$(git -C "$diverged_base_repo" cleanup-repo \
+  --base main 2>&1) || diverged_real_rc=$?
+_assert_eq "divergent real base fails closed" "2" "$diverged_real_rc"
+_assert_contains "divergent real base is diagnosed before checkout" \
+  "local base cannot be fast-forwarded to origin/main" "$diverged_real_output"
+_assert_eq "divergent failure leaves current branch unchanged" \
+  diverged-runner \
+  "$(git -C "$diverged_base_repo" branch --show-current)"
+_assert_eq "divergent failure leaves local base unchanged" \
+  "$diverged_main_oid" \
+  "$(git -C "$diverged_base_repo" rev-parse refs/heads/main)"
+
+rebase_repo=$(_clone_remote)
+git -C "$rebase_repo" switch --quiet -c rebased
+_commit_file "$rebase_repo" r1.txt one "rebased step 1"
+_commit_file "$rebase_repo" r2.txt two "rebased step 2"
+git -C "$rebase_repo" switch --quiet main
+# main advances independently first (as it has by the time a PR lands), so the
+# replayed commits get new ids and the branch tip is definitively not an
+# ancestor of main. Without this, cherry-pick can reproduce byte-identical SHAs
+# (same content + same-second committer date) and the branch would be detected
+# as a plain ancestor merge instead of a content (patch-id) merge.
+_commit_file "$rebase_repo" mainline.txt main "unrelated mainline commit"
+# Simulate a rebase merge: each branch commit replayed onto main as a NEW commit.
+# The collapsed-diff probe will not match, but every commit's patch-id is
+# present, which the per-commit check detects.
+git -C "$rebase_repo" cherry-pick rebased~1 rebased >/dev/null 2>&1
+rebased_oid=$(git -C "$rebase_repo" rev-parse refs/heads/rebased)
+result=$(git -C "$rebase_repo" cleanup-repo 2>&1)
+_assert_contains "default deletes multi-commit rebase-merged branches" \
+  "deleting rebased (content-merged)" "$result"
+_assert_eq "rebase-merged branch is deleted" "main" "$(_branches "$rebase_repo")"
+git -C "$rebase_repo" branch rebased "$rebased_oid"
+
+unmerged_repo=$(_clone_remote)
+git -C "$unmerged_repo" switch --quiet -c partial
+_commit_file "$unmerged_repo" partial.txt one "add partial step 1"
+git -C "$unmerged_repo" switch --quiet main
+# Only part of the branch's diff is on main (a different file), so the patch-id
+# check must NOT consider it merged and the branch must be kept by default.
+_commit_file "$unmerged_repo" other.txt other "add unrelated commit"
+result=$(git -C "$unmerged_repo" cleanup-repo 2>&1)
+_assert_contains "keeps branches that are not content-merged" \
+  "keeping partial; merge not proven" "$result"
+_assert_eq "unmerged branch survives default cleanup" \
+  "$(printf 'main\npartial')" "$(_branches "$unmerged_repo")"
+
+# Any unmerged content must keep the branch, even when some of it landed. A
+# rebase that replayed only the first commit leaves a second commit unmerged.
+rebase_partial_repo=$(_clone_remote)
+git -C "$rebase_partial_repo" switch --quiet -c rebased-extra
+_commit_file "$rebase_partial_repo" re1.txt one "rebased-extra step 1"
+_commit_file "$rebase_partial_repo" re2.txt two "rebased-extra step 2"
+git -C "$rebase_partial_repo" switch --quiet main
+git -C "$rebase_partial_repo" cherry-pick rebased-extra~1 >/dev/null 2>&1
+result=$(git -C "$rebase_partial_repo" cleanup-repo 2>&1)
+_assert_contains "keeps a partially rebase-merged branch with an extra commit" \
+  "keeping rebased-extra; merge not proven" "$result"
+_assert_eq "partially rebase-merged branch survives" \
+  "$(printf 'main\nrebased-extra')" "$(_branches "$rebase_partial_repo")"
+
+# Squash-merge the branch's first commits, then add one more commit that was
+# never merged. The collapsed-diff probe will not match (extra content) and the
+# per-commit check sees the unmerged commit, so the branch must be kept.
+squash_partial_repo=$(_clone_remote)
+git -C "$squash_partial_repo" switch --quiet -c squashed-extra
+_commit_file "$squash_partial_repo" se1.txt one "squashed-extra step 1"
+_commit_file "$squash_partial_repo" se2.txt two "squashed-extra step 2"
+git -C "$squash_partial_repo" switch --quiet main
+printf '%s\n' one >"$squash_partial_repo/se1.txt"
+printf '%s\n' two >"$squash_partial_repo/se2.txt"
+git -C "$squash_partial_repo" add se1.txt se2.txt
+git -C "$squash_partial_repo" commit --quiet -m "squashed-extra (#1)"
+git -C "$squash_partial_repo" switch --quiet squashed-extra
+_commit_file "$squash_partial_repo" se3.txt three "squashed-extra step 3 (unmerged)"
+git -C "$squash_partial_repo" switch --quiet main
+result=$(git -C "$squash_partial_repo" cleanup-repo 2>&1)
+_assert_contains "keeps a squash-merged branch with an extra unmerged commit" \
+  "keeping squashed-extra; merge not proven" "$result"
+_assert_eq "squash-merged branch with extra work survives" \
+  "$(printf 'main\nsquashed-extra')" "$(_branches "$squash_partial_repo")"
+
+# Patch IDs deliberately ignore whitespace, but cleanup classification must use
+# the exact net tree and reject byte-distinct content.
+whitespace_repo=$(_clone_remote)
+git -C "$whitespace_repo" switch --quiet -c whitespace-distinct
+printf 'alpha beta\n' >"$whitespace_repo/whitespace.txt"
+git -C "$whitespace_repo" add whitespace.txt
+git -C "$whitespace_repo" commit --quiet -m "add branch whitespace"
+git -C "$whitespace_repo" switch --quiet main
+printf 'alpha    beta\n' >"$whitespace_repo/whitespace.txt"
+git -C "$whitespace_repo" add whitespace.txt
+git -C "$whitespace_repo" commit --quiet -m "add main whitespace"
+result=$(git -C "$whitespace_repo" cleanup-repo 2>&1)
+_assert_contains "keeps patch-equivalent byte-distinct content" \
+  "keeping whitespace-distinct; merge not proven" "$result"
+_assert_eq "byte-distinct branch survives default cleanup" \
+  "$(printf 'main\nwhitespace-distinct')" "$(_branches "$whitespace_repo")"
+
+# A patch ID can identify several commits because it ignores whitespace. An
+# inexact candidate must not hide a later candidate whose raw delta is exact.
+multiple_candidate_repo=$(_clone_remote)
+git -C "$multiple_candidate_repo" switch --quiet -c exact-after-inexact
+printf 'alpha beta\n' >"$multiple_candidate_repo/multiple.txt"
+git -C "$multiple_candidate_repo" add multiple.txt
+git -C "$multiple_candidate_repo" commit --quiet -m "add exact branch bytes"
+git -C "$multiple_candidate_repo" switch --quiet main
+printf 'alpha beta\n' >"$multiple_candidate_repo/multiple.txt"
+git -C "$multiple_candidate_repo" add multiple.txt
+git -C "$multiple_candidate_repo" commit --quiet -m "add exact bytes earlier"
+git -C "$multiple_candidate_repo" rm --quiet multiple.txt
+git -C "$multiple_candidate_repo" commit --quiet -m "remove exact bytes"
+printf 'alpha    beta\n' >"$multiple_candidate_repo/multiple.txt"
+git -C "$multiple_candidate_repo" add multiple.txt
+git -C "$multiple_candidate_repo" commit --quiet -m "add inexact whitespace later"
+printf 'edited later\n' >"$multiple_candidate_repo/multiple.txt"
+git -C "$multiple_candidate_repo" add multiple.txt
+git -C "$multiple_candidate_repo" commit --quiet -m "edit exact bytes later"
+multiple_candidate_output=$(git -C "$multiple_candidate_repo" cleanup-repo 2>&1)
+_assert_contains "searches past a newer inexact historical candidate" \
+  "deleting exact-after-inexact (content-merged)" "$multiple_candidate_output"
+_assert_eq "older exact candidate permits cleanup" main \
+  "$(_branches "$multiple_candidate_repo")"
+
+# Failure to produce either exact delta is not proof of a merge.
+whitespace_branch_oid=$(git -C "$whitespace_repo" rev-parse whitespace-distinct)
+whitespace_base_oid=$(git -C "$whitespace_repo" rev-parse main)
+diff_failure_bin=$(_tmpdir)
+_write_diff_tree_failure_git "$diff_failure_bin"
+for failure_side in base branch; do
+  case "$failure_side" in
+    branch) diff_failure_target=$whitespace_branch_oid ;;
+    base) diff_failure_target=$whitespace_base_oid ;;
+  esac
+  diff_failure_output=$(cd "$whitespace_repo" &&
+    PATH="$diff_failure_bin:$PATH" \
+      GIT_DIFF_TREE_FAIL_TARGET="$diff_failure_target" \
+      GIT_DIFF_TREE_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+      "$ROOT/bin/git-cleanup-repo" 2>&1)
+  _assert_contains "keeps branch after $failure_side delta producer failure" \
+    "keeping whitespace-distinct; merge not proven" "$diff_failure_output"
+  _assert_eq "$failure_side delta producer failure preserves branch" \
+    "$whitespace_branch_oid" \
+    "$(git -C "$whitespace_repo" rev-parse refs/heads/whitespace-distinct)"
+done
+
+# Exact comparison covers tree modes, not only bytes.
+tree_repo=$(_clone_remote)
+git -C "$tree_repo" switch --quiet -c mode-distinct
+printf 'same bytes\n' >"$tree_repo/mode.txt"
+chmod +x "$tree_repo/mode.txt"
+git -C "$tree_repo" add mode.txt
+git -C "$tree_repo" commit --quiet -m "add executable"
+git -C "$tree_repo" switch --quiet main
+printf 'same bytes\n' >"$tree_repo/mode.txt"
+git -C "$tree_repo" add mode.txt
+git -C "$tree_repo" commit --quiet -m "add regular file"
+result=$(git -C "$tree_repo" cleanup-repo 2>&1)
+_assert_contains "keeps mode-distinct tree entry" \
+  "keeping mode-distinct; merge not proven" "$result"
+
+later_repo=$(_clone_remote)
+git -C "$later_repo" switch --quiet -c landed-then-edited
+_commit_file "$later_repo" shared.txt landed "add landed content"
+git -C "$later_repo" switch --quiet main
+printf '%s\n' landed >"$later_repo/shared.txt"
+git -C "$later_repo" add shared.txt
+git -C "$later_repo" commit --quiet -m "squash landed content"
+printf '%s\n' later >"$later_repo/shared.txt"
+git -C "$later_repo" add shared.txt
+git -C "$later_repo" commit --quiet -m "edit landed path later"
+result=$(git -C "$later_repo" cleanup-repo 2>&1)
+_assert_contains "deletes exact squash branch after later same-path edit" \
+  "deleting landed-then-edited (content-merged)" "$result"
+_assert_eq "later same-path edit does not strand squash-merged branch" \
+  "main" "$(_branches "$later_repo")"
+
+# A first-parent merge transition can carry the same exact collapsed delta as
+# a squash commit. The side commit is intentionally not on the first-parent
+# walk; the merge's first-parent-to-commit transition is the historical proof.
+merge_transition_repo=$(_clone_remote)
+merge_transition_root=$(git -C "$merge_transition_repo" rev-parse main)
+git -C "$merge_transition_repo" switch --quiet -c transition-base \
+  "$merge_transition_root"
+_commit_file "$merge_transition_repo" side.txt side \
+  "advance the transition side"
+transition_side=$(git -C "$merge_transition_repo" rev-parse HEAD)
+git -C "$merge_transition_repo" switch --quiet -c merged-via-transition \
+  "$transition_side"
+_commit_file "$merge_transition_repo" transition.txt landed \
+  "add transition content"
+git -C "$merge_transition_repo" switch --quiet main
+_commit_file "$merge_transition_repo" mainline.txt mainline \
+  "advance main before transition merge"
+git -C "$merge_transition_repo" merge --quiet --no-ff --no-commit \
+  transition-base
+git -C "$merge_transition_repo" rm --force --quiet side.txt
+_commit_file "$merge_transition_repo" transition.txt landed \
+  "merge exact transition"
+_commit_file "$merge_transition_repo" transition.txt later \
+  "edit transition path later"
+for diff_merges in off combined; do
+  git -C "$merge_transition_repo" config log.diffMerges "$diff_merges"
+  merge_transition_config_output=$(git -C "$merge_transition_repo" \
+    cleanup-repo --dry-run 2>&1)
+  _assert_contains "inherited $diff_merges merge display keeps exact proof" \
+    "would delete merged-via-transition at " \
+    "$merge_transition_config_output"
+done
+git -C "$merge_transition_repo" config --unset log.diffMerges
+merge_transition_output=$(git -C "$merge_transition_repo" cleanup-repo 2>&1)
+_assert_contains "deletes squash branch carried by a first-parent merge transition" \
+  "deleting merged-via-transition (content-merged)" \
+  "$merge_transition_output"
+_assert_eq "later edit does not strand a merge-transition squash" \
+  "main" "$(_branches "$merge_transition_repo")"
+
+# Default path-history simplification must not hide a merge transition whose
+# result is tree-same to its second parent. The first-parent transition is still
+# the exact historical squash evidence cleanup needs.
+treesame_transition_repo=$(_clone_remote)
+treesame_transition_root=$(git -C "$treesame_transition_repo" rev-parse main)
+git -C "$treesame_transition_repo" switch --quiet \
+  -c merged-via-treesame-transition "$treesame_transition_root"
+_commit_file "$treesame_transition_repo" treesame.txt landed \
+  "add tree-same victim content"
+git -C "$treesame_transition_repo" switch --quiet \
+  -c treesame-carrier "$treesame_transition_root"
+_commit_file "$treesame_transition_repo" treesame.txt landed \
+  "carry tree-same transition content"
+git -C "$treesame_transition_repo" switch --quiet main
+_commit_file "$treesame_transition_repo" mainline.txt mainline \
+  "advance main before tree-same merge"
+git -C "$treesame_transition_repo" merge --quiet --no-ff treesame-carrier \
+  -m "merge tree-same transition"
+_commit_file "$treesame_transition_repo" treesame.txt later \
+  "edit tree-same transition later"
+treesame_transition_output=$(git -C "$treesame_transition_repo" \
+  cleanup-repo 2>&1)
+_assert_contains "deletes squash branch carried by a tree-same merge transition" \
+  "deleting merged-via-treesame-transition (content-merged)" \
+  "$treesame_transition_output"
+_assert_eq "later edit does not strand a tree-same merge-transition squash" \
+  "main" "$(_branches "$treesame_transition_repo")"
+
+# Only first-parent transitions count as historical replay evidence. An exact
+# side-branch commit that a merge conflict discards is reachable from main, but
+# its delta never became a mainline transition.
+discarded_repo=$(_clone_remote)
+git -C "$discarded_repo" config rerere.enabled false
+_commit_file "$discarded_repo" shared.txt base "add shared base"
+discarded_base=$(git -C "$discarded_repo" rev-parse main)
+git -C "$discarded_repo" switch --quiet -c unlanded
+_commit_file "$discarded_repo" shared.txt topic "add unlanded topic"
+git -C "$discarded_repo" switch --quiet -c discarded-copy "$discarded_base"
+_commit_file "$discarded_repo" shared.txt topic "add independent topic copy"
+git -C "$discarded_repo" switch --quiet main
+_commit_file "$discarded_repo" shared.txt mainline "edit mainline differently"
+if git -C "$discarded_repo" merge --no-ff discarded-copy \
+  -m "merge while discarding topic" >/dev/null 2>&1; then
+  _fail "discarded side-branch fixture produces a conflict"
+fi
+printf '%s\n' mainline >"$discarded_repo/shared.txt"
+git -C "$discarded_repo" add shared.txt
+git -C "$discarded_repo" commit --quiet -m "merge while discarding topic"
+discarded_output=$(git -C "$discarded_repo" cleanup-repo 2>&1)
+_assert_contains "keeps a delta discarded by mainline conflict resolution" \
+  "keeping unlanded; merge not proven" "$discarded_output"
+_assert_eq "discarded side delta does not prove the branch merged" \
+  "$(printf 'main\nunlanded')" "$(_branches "$discarded_repo")"
+
+# A merge base can sit on a merged side branch instead of main's first-parent
+# chain. In that graph, revision exclusion still exposes unrelated mainline
+# commits from before the branch point. Even an exact one cannot prove this
+# branch landed because it predates the branch's actual base.
+predated_repo=$(_clone_remote)
+predated_root=$(git -C "$predated_repo" rev-parse main)
+git -C "$predated_repo" switch --quiet -c side-base "$predated_root"
+_commit_file "$predated_repo" side.txt side "advance side base"
+git -C "$predated_repo" switch --quiet -c predated-victim
+_commit_file "$predated_repo" shared.txt topic "add victim topic"
+git -C "$predated_repo" switch --quiet main
+_commit_file "$predated_repo" shared.txt topic "independently add topic earlier"
+predated_candidate=$(git -C "$predated_repo" rev-parse HEAD)
+git -C "$predated_repo" revert --no-edit "$predated_candidate" >/dev/null
+git -C "$predated_repo" merge --quiet --no-ff side-base \
+  -m "merge side base after reverted topic"
+predated_output=$(git -C "$predated_repo" cleanup-repo 2>&1)
+_assert_contains "keeps an exact candidate that predates the real branch base" \
+  "keeping predated-victim; merge not proven" "$predated_output"
+_assert_eq "pre-branch candidate cannot prove later branch cleanup" \
+  "$(printf 'main\npredated-victim')" "$(_branches "$predated_repo")"
+
+# Exact squash merges still match with modes, symlinks, binary data, unusual
+# path syntax, a newline in a path, and a file without a final newline.
+exact_repo=$(_clone_remote)
+exact_weird=':(literal)name.txt'
+exact_newline=$'line\nbreak.txt'
+_commit_file "$exact_repo" delete-me.txt obsolete "add file for exact deletion"
+git -C "$exact_repo" switch --quiet -c exact-tree
+git -C "$exact_repo" rm --quiet delete-me.txt
+printf '#!/bin/sh\nprintf exact\n' >"$exact_repo/executable"
+chmod +x "$exact_repo/executable"
+ln -s executable "$exact_repo/exact-link"
+printf '\000exact bytes\377' >"$exact_repo/exact.dat"
+printf 'exact no final newline' >"$exact_repo/exact-eof.txt"
+printf '%s\n' pathspec >"$exact_repo/$exact_weird"
+printf '%s\n' newline >"$exact_repo/$exact_newline"
+git -C "$exact_repo" add --all
+git -C "$exact_repo" commit --quiet -m "add exact branch tree"
+_commit_file "$exact_repo" exact-step2.txt second "add exact second step"
+git -C "$exact_repo" switch --quiet main
+git -C "$exact_repo" rm --quiet delete-me.txt
+printf '#!/bin/sh\nprintf exact\n' >"$exact_repo/executable"
+chmod +x "$exact_repo/executable"
+ln -s executable "$exact_repo/exact-link"
+printf '\000exact bytes\377' >"$exact_repo/exact.dat"
+printf 'exact no final newline' >"$exact_repo/exact-eof.txt"
+printf '%s\n' pathspec >"$exact_repo/$exact_weird"
+printf '%s\n' newline >"$exact_repo/$exact_newline"
+printf '%s\n' second >"$exact_repo/exact-step2.txt"
+git -C "$exact_repo" add --all
+git -C "$exact_repo" commit --quiet -m "squash exact branch tree"
+exact_tree_oid=$(git -C "$exact_repo" rev-parse refs/heads/exact-tree)
+result=$(git -C "$exact_repo" cleanup-repo 2>&1)
+_assert_contains "deletes exact rich-tree squash merge" \
+  "deleting exact-tree (content-merged)" "$result"
+_assert_eq "exact rich-tree branch is deleted" "main" "$(_branches "$exact_repo")"
+git -C "$exact_repo" branch exact-tree "$exact_tree_oid"
+
+# Normal-sized proofs restrict the base walk with NUL-safe literal pathspecs.
+# Record arguments with NUL delimiters so the assertion itself preserves the
+# newline-bearing path.
+pathspec_bin=$(_tmpdir)
+pathspec_log=$(_tmpdir)/git-log-args
+cat >"$pathspec_bin/git" <<'EOF'
+#!/usr/bin/env bash
+for arg; do
+  if [[ "$arg" == log ]]; then
+    printf '%s\0' "$@" >"$GIT_PATHSPEC_LOG"
+    break
+  fi
+done
+exec "$GIT_PATHSPEC_REAL" "$@"
+EOF
+chmod +x "$pathspec_bin/git"
+mkdir "$exact_repo/invocation-subdir"
+pathspec_output=$(cd "$exact_repo/invocation-subdir" &&
+  PATH="$pathspec_bin:$PATH" \
+    GIT_PATHSPEC_LOG="$pathspec_log" \
+    GIT_PATHSPEC_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main 2>&1)
+_assert_contains "path-limited proof still deletes exact rich tree" \
+  "deleting exact-tree (content-merged)" "$pathspec_output"
+literal_magic_seen=0
+literal_newline_seen=0
+ancestry_path_seen=0
+pathspec_arg=""
+while IFS= read -r -d '' pathspec_arg; do
+  [[ "$pathspec_arg" == ":(top,literal)$exact_weird" ]] && literal_magic_seen=1
+  [[ "$pathspec_arg" == ":(top,literal)$exact_newline" ]] && literal_newline_seen=1
+  [[ "$pathspec_arg" == --ancestry-path ]] && ancestry_path_seen=1
+done <"$pathspec_log"
+[[ -z "$pathspec_arg" ]] || _fail "pathspec argument log is NUL terminated"
+_assert_eq "top-level literal pathspec protects pathspec-magic filename" 1 \
+  "$literal_magic_seen"
+_assert_eq "top-level literal pathspec preserves newline-bearing filename" 1 \
+  "$literal_newline_seen"
+_assert_contains "nested invocation still finds historical squash candidate" \
+  "deleting exact-tree (content-merged)" "$pathspec_output"
+_assert_eq "base walk restricts candidates to the ancestry path" 1 \
+  "$ancestry_path_seen"
+git -C "$exact_repo" branch exact-tree "$exact_tree_oid"
+
+_literal_arg_count() {
+  local log_path="$1" arg="" count=0
+
+  while IFS= read -r -d '' arg; do
+    [[ "$arg" == ":(top,literal)"* ]] && count=$((count + 1))
+  done <"$log_path"
+  [[ -z "$arg" ]] || return 1
+  printf '%s\n' "$count"
+}
+
+# Bound pathspec argv by both count and bytes. Larger branches conservatively
+# fall back to the full first-parent scan instead of risking ARG_MAX failures.
+count_fallback_repo=$(_clone_remote)
+git -C "$count_fallback_repo" switch --quiet -c count-fallback
+mkdir "$count_fallback_repo/count-paths"
+count_index=1
+while ((count_index <= 257)); do
+  printf '%s\n' "$count_index" \
+    >"$count_fallback_repo/count-paths/$count_index.txt"
+  count_index=$((count_index + 1))
+done
+git -C "$count_fallback_repo" add count-paths
+git -C "$count_fallback_repo" commit --quiet -m "add many branch paths"
+git -C "$count_fallback_repo" switch --quiet main
+mkdir "$count_fallback_repo/count-paths"
+count_index=1
+while ((count_index <= 257)); do
+  printf '%s\n' "$count_index" \
+    >"$count_fallback_repo/count-paths/$count_index.txt"
+  count_index=$((count_index + 1))
+done
+git -C "$count_fallback_repo" add count-paths
+git -C "$count_fallback_repo" commit --quiet -m "squash many branch paths"
+count_fallback_output=$(cd "$count_fallback_repo" &&
+  PATH="$pathspec_bin:$PATH" \
+    GIT_PATHSPEC_LOG="$pathspec_log" \
+    GIT_PATHSPEC_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main 2>&1)
+_assert_contains "count fallback retains exact squash proof" \
+  "deleting count-fallback (content-merged)" "$count_fallback_output"
+_assert_eq "257 paths fall back to an unfiltered base walk" 0 \
+  "$(_literal_arg_count "$pathspec_log")"
+
+byte_fallback_repo=$(_clone_remote)
+git -C "$byte_fallback_repo" switch --quiet -c byte-fallback
+mkdir "$byte_fallback_repo/byte-paths"
+byte_index=1
+while ((byte_index <= 150)); do
+  printf -v byte_name '%0220d' "$byte_index"
+  printf '%s\n' "$byte_index" \
+    >"$byte_fallback_repo/byte-paths/$byte_name"
+  byte_index=$((byte_index + 1))
+done
+git -C "$byte_fallback_repo" add byte-paths
+git -C "$byte_fallback_repo" commit --quiet -m "add long branch paths"
+git -C "$byte_fallback_repo" switch --quiet main
+mkdir "$byte_fallback_repo/byte-paths"
+byte_index=1
+while ((byte_index <= 150)); do
+  printf -v byte_name '%0220d' "$byte_index"
+  printf '%s\n' "$byte_index" \
+    >"$byte_fallback_repo/byte-paths/$byte_name"
+  byte_index=$((byte_index + 1))
+done
+git -C "$byte_fallback_repo" add byte-paths
+git -C "$byte_fallback_repo" commit --quiet -m "squash long branch paths"
+byte_fallback_output=$(cd "$byte_fallback_repo" &&
+  PATH="$pathspec_bin:$PATH" \
+    GIT_PATHSPEC_LOG="$pathspec_log" \
+    GIT_PATHSPEC_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main 2>&1)
+_assert_contains "byte fallback retains exact squash proof" \
+  "deleting byte-fallback (content-merged)" "$byte_fallback_output"
+_assert_eq "large path bytes fall back to an unfiltered base walk" 0 \
+  "$(_literal_arg_count "$pathspec_log")"
+
+# Gitlinks participate in the same exact raw-tree proof. An identical target
+# is accepted, while a different commit at the same path is not.
+gitlink_repo=$(_clone_remote)
+gitlink_tree=$(printf '' | git -C "$gitlink_repo" mktree)
+gitlink_target=$(printf 'gitlink target\n' |
+  git -C "$gitlink_repo" commit-tree "$gitlink_tree")
+git -C "$gitlink_repo" switch --quiet -c exact-gitlink
+git -C "$gitlink_repo" update-index --add \
+  --cacheinfo "160000,$gitlink_target,vendor-link"
+git -C "$gitlink_repo" commit --quiet -m "add exact gitlink"
+git -C "$gitlink_repo" switch --quiet main
+git -C "$gitlink_repo" update-index --add \
+  --cacheinfo "160000,$gitlink_target,vendor-link"
+git -C "$gitlink_repo" commit --quiet -m "squash exact gitlink"
+mkdir "$gitlink_repo/vendor-link"
+git -C "$gitlink_repo" config diff.ignoreSubmodules all
+gitlink_output=$(git -C "$gitlink_repo" cleanup-repo 2>&1)
+_assert_contains "deletes exact gitlink squash despite ignore configuration" \
+  "deleting exact-gitlink (content-merged)" "$gitlink_output"
+_assert_eq "exact gitlink branch is deleted" "main" "$(_branches "$gitlink_repo")"
+
+gitlink_distinct_repo=$(_clone_remote)
+gitlink_distinct_tree=$(printf '' | git -C "$gitlink_distinct_repo" mktree)
+gitlink_branch_target=$(printf 'branch gitlink target\n' |
+  git -C "$gitlink_distinct_repo" commit-tree "$gitlink_distinct_tree")
+gitlink_base_target=$(printf 'base gitlink target\n' |
+  git -C "$gitlink_distinct_repo" commit-tree "$gitlink_distinct_tree")
+git -C "$gitlink_distinct_repo" switch --quiet -c distinct-gitlink
+git -C "$gitlink_distinct_repo" update-index --add \
+  --cacheinfo "160000,$gitlink_branch_target,vendor-link"
+git -C "$gitlink_distinct_repo" commit --quiet -m "add branch gitlink"
+git -C "$gitlink_distinct_repo" switch --quiet main
+git -C "$gitlink_distinct_repo" update-index --add \
+  --cacheinfo "160000,$gitlink_base_target,vendor-link"
+git -C "$gitlink_distinct_repo" commit --quiet -m "add distinct base gitlink"
+mkdir "$gitlink_distinct_repo/vendor-link"
+git -C "$gitlink_distinct_repo" config diff.ignoreSubmodules all
+gitlink_distinct_output=$(git -C "$gitlink_distinct_repo" cleanup-repo 2>&1)
+_assert_contains "keeps distinct gitlink despite ignore configuration" \
+  "keeping distinct-gitlink; merge not proven" "$gitlink_distinct_output"
+
+# Every streamed squash-proof producer is mandatory. A failure must not fall
+# through to a false merged result.
+for proof_failure in diff log patch-id; do
+  proof_bin=$(_tmpdir)
+  proof_tmp=$(_tmpdir)
+  cat >"$proof_bin/git" <<'EOF'
+#!/usr/bin/env bash
+for arg; do
+  [[ "$arg" == "$GIT_SQUASH_PROOF_FAILURE" ]] && exit 88
+done
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+  chmod +x "$proof_bin/git"
+  proof_output=$(cd "$readonly_repo" &&
+    PATH="$proof_bin:$PATH" \
+      TMPDIR="$proof_tmp" \
+      GIT_SQUASH_PROOF_FAILURE="$proof_failure" \
+      "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1)
+  _assert_contains "$proof_failure failure is not accepted as a squash proof" \
+    "keeping readonly-squash; merge not proven" "$proof_output"
+  _assert_eq "$proof_failure failure preserves the squash branch" \
+    "$(printf 'main\nreadonly-squash')" "$(_branches "$readonly_repo")"
+  _assert_eq "$proof_failure failure removes private workspace" "" \
+    "$(_tool_artifacts "$proof_tmp")"
+done
+
+# The path-limiting producer is separately mandatory, and a successful command
+# with an unterminated trailing record is malformed rather than a partial path
+# inventory that may be trusted.
+path_producer_bin=$(_tmpdir)
+cat >"$path_producer_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == diff ]]; then
+  for arg; do
+    if [[ "$arg" == --name-only ]]; then
+      case "$GIT_PATH_PRODUCER_MODE" in
+        failure) exit 88 ;;
+        unterminated)
+          "$GIT_PATH_PRODUCER_REAL" "$@" || exit $?
+          printf '%s' trailing-path-data
+          exit 0
+          ;;
+        *) exit 89 ;;
+      esac
+    fi
+  done
+fi
+exec "$GIT_PATH_PRODUCER_REAL" "$@"
+EOF
+chmod +x "$path_producer_bin/git"
+for path_producer_mode in failure unterminated; do
+  path_producer_tmp=$(_tmpdir)
+  path_producer_output=$(cd "$readonly_repo" &&
+    PATH="$path_producer_bin:$PATH" \
+      TMPDIR="$path_producer_tmp" \
+      GIT_PATH_PRODUCER_MODE="$path_producer_mode" \
+      GIT_PATH_PRODUCER_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+      "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1)
+  _assert_contains "$path_producer_mode path inventory is not merge proof" \
+    "keeping readonly-squash; merge not proven" "$path_producer_output"
+  _assert_eq "$path_producer_mode path inventory removes private workspace" \
+    "" "$(_tool_artifacts "$path_producer_tmp")"
+done
+
+# Successful producers with malformed trailing data are operational failures,
+# not a valid non-match that may fall through to the cherry proof.
+malformed_bin=$(_tmpdir)
+cat >"$malformed_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == patch-id ]]; then
+  input=$(cat)
+  if [[ "$GIT_MALFORMED_PROOF_MODE" == foreign-width ]]; then
+    printf '%064d %064d\n' 1 2
+    exit 0
+  fi
+  if [[ "$input" == commit\ * ]]; then
+    valid=$(printf '%s\n' "$input" | "$GIT_TOOLS_TEST_REAL_GIT" "$@") || exit $?
+    patch_id=${valid%% *}
+    source_id=${valid#* }
+    case "$GIT_MALFORMED_PROOF_MODE" in
+      one-char) printf 'a %s\n' "$source_id" ;;
+      mixed-width) printf '%s %s000000000000000000000000\n' "$patch_id" "$source_id" ;;
+      extra) printf '%s extra\n' "$valid" ;;
+      unterminated) printf '%s' "$valid" ;;
+      *) exit 89 ;;
+    esac
+    exit 0
+  fi
+  printf '%s\n' "$input" | "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+  exit $?
+fi
+if [[ "${1:-}" == cherry ]]; then
+  printf '%s\n' cherry >>"$GIT_MALFORMED_PROOF_LOG"
+fi
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$malformed_bin/git"
+for malformed_mode in one-char mixed-width extra unterminated foreign-width; do
+  malformed_log=$(_tmpdir)/git-invocations
+  malformed_output=$(cd "$readonly_repo" &&
+    PATH="$malformed_bin:$PATH" \
+      GIT_MALFORMED_PROOF_LOG="$malformed_log" \
+      GIT_MALFORMED_PROOF_MODE="$malformed_mode" \
+      "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1)
+  _assert_contains "$malformed_mode patch-id record is not accepted as merged" \
+    "keeping readonly-squash; merge not proven" "$malformed_output"
+  _assert_eq "$malformed_mode patch-id fails before cherry fallback" "" \
+    "$(if [[ -e "$malformed_log" ]]; then printf invoked; fi)"
+done
+
+# Squash proof uses a private, invocation-scoped workspace and removes it on a
+# successful classification, even under a permissive caller umask.
+stream_tmp=$(_tmpdir)
+_assert_eq "successful proof TMPDIR starts without artifacts" "" \
+  "$(_tool_artifacts "$stream_tmp")"
+stream_output=$(cd "$readonly_repo" &&
+  (
+    umask 000
+    TMPDIR="$stream_tmp" "$ROOT/bin/git-cleanup-repo" \
+      --base main --dry-run 2>&1
+  ) )
+_assert_contains "streamed squash proof still reports exact merge" \
+  "would delete readonly-squash at " "$stream_output"
+_assert_eq "successful squash proof removes private workspace" "" \
+  "$(_tool_artifacts "$stream_tmp")"
+
+# Workspace creation is mandatory. Failure must classify conservatively.
+mktemp_failure_bin=$(_tmpdir)
+mktemp_failure_real=$(command -v mktemp)
+cat >"$mktemp_failure_bin/mktemp" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *git-tools-patch.*) exit 88 ;;
+esac
+exec "$GIT_PATCH_REAL_MKTEMP" "$@"
+EOF
+chmod +x "$mktemp_failure_bin/mktemp"
+mktemp_failure_output=$(cd "$readonly_repo" &&
+  PATH="$mktemp_failure_bin:$PATH" \
+    GIT_PATCH_REAL_MKTEMP="$mktemp_failure_real" \
+    "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1)
+_assert_contains "mktemp failure is not accepted as a squash proof" \
+  "keeping readonly-squash; merge not proven" "$mktemp_failure_output"
+
+# Cleanup failure is also unknown. Leave the injected workspace in place long
+# enough to verify restrictive directory and file modes under umask 000.
+cleanup_tmp=$(_tmpdir)
+cleanup_failure_bin=$(_tmpdir)
+cleanup_real_rm=$(command -v rm)
+cat >"$cleanup_failure_bin/rm" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *git-tools-patch.*) exit 88 ;;
+esac
+exec "$GIT_PATCH_REAL_RM" "$@"
+EOF
+chmod +x "$cleanup_failure_bin/rm"
+cleanup_failure_output=$(cd "$readonly_repo" &&
+  (
+    umask 000
+    TMPDIR="$cleanup_tmp" \
+      PATH="$cleanup_failure_bin:$PATH" \
+      GIT_PATCH_REAL_RM="$cleanup_real_rm" \
+      "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1
+  ) )
+_assert_contains "workspace cleanup failure is not accepted as merged" \
+  "keeping readonly-squash; merge not proven" "$cleanup_failure_output"
+cleanup_artifacts=$(_tool_artifacts "$cleanup_tmp")
+cleanup_artifact_count=$(printf '%s\n' "$cleanup_artifacts" |
+  awk 'NF { count++ } END { print count + 0 }')
+_assert_eq "cleanup failure leaves one inspectable workspace" "1" \
+  "$cleanup_artifact_count"
+if [[ -n "$cleanup_artifacts" ]]; then
+  _assert_eq "squash workspace directory is private" "700" \
+    "$(_mode "$cleanup_artifacts")"
+  _assert_eq "branch patch-id file is private" "600" \
+    "$(_mode "$cleanup_artifacts/branch.patch-ids")"
+  _assert_eq "base patch-id file is private" "600" \
+    "$(_mode "$cleanup_artifacts/base.patch-ids")"
+  _assert_eq "branch path file is private" "600" \
+    "$(_mode "$cleanup_artifacts/branch.paths")"
+  _assert_eq "branch raw-delta file is private" "600" \
+    "$(_mode "$cleanup_artifacts/branch.raw")"
+  _assert_eq "candidate raw-delta file is private" "600" \
+    "$(_mode "$cleanup_artifacts/candidate.raw")"
+  _assert_eq "comparison diagnostic file is private" "600" \
+    "$(_mode "$cleanup_artifacts/comparison.stderr")"
+  "$cleanup_real_rm" -f "$cleanup_artifacts/branch.patch-ids" \
+    "$cleanup_artifacts/base.patch-ids" \
+    "$cleanup_artifacts/branch.paths" \
+    "$cleanup_artifacts/branch.raw" \
+    "$cleanup_artifacts/candidate.raw" \
+    "$cleanup_artifacts/comparison.stderr"
+  rmdir "$cleanup_artifacts"
+fi
+
+# The streaming helper is subshell-scoped: it must not alter caller traps,
+# options, or globals when this sourced library API is used directly.
+caller_state_output=$(cd "$readonly_repo" && bash -c '
+  source "$1/lib/git-tools-base.sh"
+  trap "exit 77" TERM
+  trap_before=$(trap -p TERM)
+  set +o pipefail
+  caller_sentinel=unchanged
+  branch=$(git rev-parse refs/heads/readonly-squash)
+  base=$(git rev-parse refs/heads/main)
+  gt_branch_content_merged "$branch" "$base" || exit 1
+  [[ "$(trap -p TERM)" == "$trap_before" ]] || exit 2
+  [[ "$caller_sentinel" == unchanged ]] || exit 3
+  ! shopt -qo pipefail || exit 4
+  printf preserved
+' _ "$ROOT" 2>&1)
+_assert_eq "squash helper preserves caller shell state" preserved \
+  "$caller_state_output"
+
+# Cleanup paths must not inherit caller attributes through Bash's dynamic
+# scoping. In particular, an integer path must never become the unrelated file
+# named "0", and readonly names must not prevent proof setup.
+caller_collision_output=$(cd "$readonly_repo" && bash -c '
+  source "$1/lib/git-tools-base.sh"
+  touch 0
+  declare -i branch_file=7
+  readonly tmpdir=caller
+  branch=$(git rev-parse refs/heads/readonly-squash)
+  base=$(git rev-parse refs/heads/main)
+  gt_branch_content_merged "$branch" "$base" || exit 1
+  [[ -e 0 ]] || exit 2
+  [[ "$branch_file" == 7 && "$tmpdir" == caller ]] || exit 3
+  rm -f 0
+  printf isolated
+' _ "$ROOT" 2>&1)
+_assert_eq "squash cleanup paths ignore caller variable attributes" isolated \
+  "$caller_collision_output"
+
+# A handled signal after workspace creation but before the captured EXIT trap is
+# installed must still fail the proof conservatively and remove that workspace.
+signal_setup_tmp=$(_tmpdir)
+signal_setup_marker=$(_tmpdir)/signal-fired
+signal_setup_killer=$(_tmpdir)/signal-parent
+cat >"$signal_setup_killer" <<'EOF'
+#!/bin/bash
+kill -TERM "$PPID"
+EOF
+chmod +x "$signal_setup_killer"
+signal_setup_output=$(cd "$readonly_repo" &&
+  GIT_PATCH_SIGNAL_KILLER="$signal_setup_killer" \
+    GIT_PATCH_SIGNAL_MARKER="$signal_setup_marker" \
+    TMPDIR="$signal_setup_tmp" bash -c '
+    source "$1/lib/git-tools-base.sh"
+    set -T
+    trap '\''
+      case "$BASH_COMMAND" in
+        _gt_squash_branch_file=*)
+          trap - DEBUG
+          : >"$GIT_PATCH_SIGNAL_MARKER"
+          "$GIT_PATCH_SIGNAL_KILLER"
+          ;;
+      esac
+    '\'' DEBUG
+    branch=$(git rev-parse refs/heads/readonly-squash)
+    base=$(git rev-parse refs/heads/main)
+    if gt_branch_content_merged "$branch" "$base"; then
+      exit 1
+    fi
+    trap - DEBUG
+    [[ -e "$GIT_PATCH_SIGNAL_MARKER" ]] || exit 2
+    printf interrupted
+  ' _ "$ROOT" 2>&1)
+if [[ "$_term_ignored" == 1 ]]; then
+  _pass "setup-time TERM fails squash proof conservatively (skipped: SIGTERM ignored at start)"
+else
+  _assert_eq "setup-time TERM fails squash proof conservatively" interrupted \
+    "$signal_setup_output"
+fi
+_assert_eq "setup-time TERM removes squash workspace" "" \
+  "$(_tool_artifacts "$signal_setup_tmp")"
+
+# Every producer in the current-snapshot fallback must complete successfully.
+# Use the multi-commit replay fixture: an exact historical squash now returns
+# before this fallback by design.
+for proof_failure in sort comm; do
+  proof_bin=$(_tmpdir)
+  cat >"$proof_bin/$proof_failure" <<'EOF'
+#!/usr/bin/env bash
+exit 88
+EOF
+  chmod +x "$proof_bin/$proof_failure"
+  proof_output=$(cd "$rebase_repo" &&
+    PATH="$proof_bin:$PATH" "$ROOT/bin/git-cleanup-repo" 2>&1)
+  _assert_contains "$proof_failure failure is not accepted as merged" \
+    "keeping rebased; merge not proven" "$proof_output"
+  _assert_eq "$proof_failure failure preserves branch" \
+    "$(printf 'main\nrebased')" "$(_branches "$rebase_repo")"
+done
+
+# Exact raw-delta equality must not add a dependency on cmp: some supported
+# minimal distributions do not install it.
+cmp_failure_bin=$(_tmpdir)
+cat >"$cmp_failure_bin/cmp" <<'EOF'
+#!/usr/bin/env bash
+exit 127
+EOF
+chmod +x "$cmp_failure_bin/cmp"
+cmp_failure_output=$(cd "$readonly_repo" &&
+  PATH="$cmp_failure_bin:$PATH" \
+    "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1)
+_assert_contains "historical squash proof does not require cmp" \
+  "would delete readonly-squash at " "$cmp_failure_output"
+_assert_eq "cmp-free dry run preserves the squash branch" \
+  "$(printf 'main\nreadonly-squash')" "$(_branches "$readonly_repo")"
+
+# Exact raw-delta equality is mandatory; an indeterminate Git comparison is
+# not a historical squash proof and must keep the branch.
+comparison_failure_bin=$(_tmpdir)
+comparison_failure_log=$(_tmpdir)/git-invocations
+cat >"$comparison_failure_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == diff ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == --no-index ]]; then
+      printf '%s\n' comparison >>"$GIT_COMPARISON_FAILURE_LOG"
+      printf '%s\n' 'error: simulated comparator access failure' >&2
+      exit 1
+    fi
+  done
+fi
+if [[ -e "$GIT_COMPARISON_FAILURE_LOG" ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == diff-tree || "$arg" == cherry ]]; then
+      printf '%s\n' fallback >>"$GIT_COMPARISON_FAILURE_LOG"
+      break
+    fi
+  done
+fi
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$comparison_failure_bin/git"
+comparison_failure_output=$(cd "$readonly_repo" &&
+  PATH="$comparison_failure_bin:$PATH" \
+    GIT_COMPARISON_FAILURE_LOG="$comparison_failure_log" \
+    "$ROOT/bin/git-cleanup-repo" --base main --dry-run 2>&1)
+_assert_contains "raw comparison failure is not accepted as squash proof" \
+  "keeping readonly-squash; merge not proven" "$comparison_failure_output"
+_assert_eq "raw comparison failure stops before replay fallback" comparison \
+  "$(<"$comparison_failure_log")"
+_assert_eq "raw comparison failure preserves the squash branch" \
+  "$(printf 'main\nreadonly-squash')" "$(_branches "$readonly_repo")"
+
+# Failure to open the comparison diagnostic must be distinguishable from
+# Git's ordinary status-1 non-match. Exercise both the current direct
+# redirection and the separately checked descriptor used by the implementation.
+# A self-referential symlink fails even as root while remaining size-false, so
+# the old ambiguous status-1 path cannot pass the later diagnostic-size check.
+comparison_open_tmp=$(_tmpdir)
+comparison_open_output=$(cd "$readonly_repo" &&
+  TMPDIR="$comparison_open_tmp" bash -c '
+    source "$1/lib/git-tools-base.sh"
+    set -T
+    trap '\''
+      case "$BASH_COMMAND" in
+        exec\ 3\>* | git\ diff\ --no-index*)
+          trap - DEBUG
+          rm -f "$_gt_squash_comparison_error_file"
+          ln -s "$_gt_squash_comparison_error_file" \
+            "$_gt_squash_comparison_error_file"
+          ;;
+      esac
+    '\'' DEBUG
+    branch=$(git rev-parse refs/heads/readonly-squash)
+    base=$(git rev-parse refs/heads/main)
+    merge_base=$(git merge-base "$base" "$branch") || exit 3
+    status=0
+    _gt_squash_patch_merged "$branch" "$base" "$merge_base" || status=$?
+    trap - DEBUG
+    printf "status=%s\n" "$status"
+  ' _ "$ROOT" 2>&1)
+_assert_contains "comparison diagnostic open failure is indeterminate" \
+  "status=2" "$comparison_open_output"
+_assert_eq "comparison diagnostic open failure removes workspace" "" \
+  "$(_tool_artifacts "$comparison_open_tmp")"
+
+# An operational ancestry failure is unknown, not evidence that content proof
+# should run. Keep this fault separate from the cherry producer fault.
+ancestor_bin=$(_tmpdir)
+cat >"$ancestor_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == merge-base && "${2:-}" == --is-ancestor &&
+  "${3:-}" == "$GIT_ANCESTOR_FAIL_TARGET" ]]; then
+  exit 88
+fi
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$ancestor_bin/git"
+exact_branch_oid=$(git -C "$exact_repo" rev-parse refs/heads/exact-tree)
+ancestor_output=$(cd "$exact_repo" &&
+  PATH="$ancestor_bin:$PATH" \
+    GIT_ANCESTOR_FAIL_TARGET="$exact_branch_oid" \
+    "$ROOT/bin/git-cleanup-repo" 2>&1)
+_assert_contains "ancestry failure is not accepted as merged" \
+  "keeping exact-tree; merge not proven" "$ancestor_output"
+_assert_eq "ancestry failure preserves branch" \
+  "$(printf 'exact-tree\nmain')" "$(_branches "$exact_repo")"
+
+# The cherry path must be reached with ancestry fully operational, then reject
+# a completed-looking prefix followed by failure.
+cherry_bin=$(_tmpdir)
+cherry_log=$(_tmpdir)/git-invocations
+cat >"$cherry_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == merge-base && "${2:-}" == --is-ancestor ]]; then
+  printf '%s\n' ancestry >>"$GIT_CHERRY_PROOF_LOG"
+fi
+if [[ "${1:-}" == cherry ]]; then
+  printf '%s\n' cherry >>"$GIT_CHERRY_PROOF_LOG"
+  printf '%s\n' '- partial-proof'
+  exit 88
+fi
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$cherry_bin/git"
+cherry_output=$(cd "$rebase_repo" &&
+  PATH="$cherry_bin:$PATH" \
+    GIT_CHERRY_PROOF_LOG="$cherry_log" \
+    "$ROOT/bin/git-cleanup-repo" 2>&1)
+_assert_contains "cherry failure is not accepted as merged" \
+  "keeping rebased; merge not proven" "$cherry_output"
+_assert_contains "cherry fault test exercises ancestry" ancestry \
+  "$(<"$cherry_log")"
+_assert_contains "cherry fault test reaches git cherry" cherry \
+  "$(<"$cherry_log")"
+_assert_eq "cherry failure preserves branch" \
+  "$(printf 'main\nrebased')" "$(_branches "$rebase_repo")"
+
+# The per-commit replay path also treats an operational grep error as unknown.
+grep_failure_bin=$(_tmpdir)
+cat >"$grep_failure_bin/grep" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -q && "${2:-}" == '^+' ]]; then
+  exit 88
+fi
+exec "$GIT_TOOLS_TEST_REAL_GREP" "$@"
+EOF
+chmod +x "$grep_failure_bin/grep"
+grep_failure_output=$(cd "$rebase_repo" &&
+  PATH="$grep_failure_bin:$PATH" "$ROOT/bin/git-cleanup-repo" 2>&1)
+_assert_contains "grep failure is not accepted as merged" \
+  "keeping rebased; merge not proven" "$grep_failure_output"
+_assert_eq "grep failure preserves branch" \
+  "$(printf 'main\nrebased')" "$(_branches "$rebase_repo")"
+
+gt_test_part_finish "$_failures"

@@ -39,8 +39,32 @@ test_files=(
   "$ROOT/test/test-temp-test"
   "$ROOT/test/hermetic-git-test"
 )
+# A command suite with a directory of parts lists them itself, and refuses when
+# the list and the directory disagree, so no part can go missing unnoticed.
 for command in "${commands[@]}"; do
-  test_files+=("$ROOT/test/$command-test")
+  if [[ -d "$ROOT/test/$command" ]]; then
+    part_listing=$("$ROOT/test/$command-test" --list-parts) || exit "$?"
+    while IFS= read -r part; do
+      test_files+=("$part")
+    done <<<"$part_listing"
+  else
+    test_files+=("$ROOT/test/$command-test")
+  fi
+done
+
+# Suites that take longest start first, so none of them is left running alone
+# at the end. Output still replays in the order above. The list only affects
+# speed: update it when the times printed at the end of a run say so.
+slow_commands=(git-pr-watch git-pr-land git-cleanup-repo git-pr-land-stack git-pr-restack)
+start_order=()
+for slow in "${slow_commands[@]}" ""; do
+  for index in "${!test_files[@]}"; do
+    suite=${test_files[$index]#"$ROOT/test/"}
+    suite=${suite%%/*}
+    suite=${suite%-test}
+    [[ " ${slow_commands[*]} " == *" $suite "* ]] || suite=""
+    [[ "$suite" != "$slow" ]] || start_order+=("$index")
+  done
 done
 
 "$ROOT/support/sync-launcher-bootstrap" --check
@@ -65,7 +89,22 @@ if [[ "${GIT_TOOLS_SKIP_SHELLCHECK:-0}" != 1 ]] &&
   )
 fi
 
-jobs=${GIT_TOOLS_TEST_JOBS:-4}
+# One suite per CPU, but at least 4 because suites also wait, and at most 8 so
+# a run leaves room for other work on a large shared machine. Phones stay at 4.
+default_jobs() {
+  local cpus
+
+  cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || cpus=4
+  case "$cpus" in
+    "" | *[!0-9]*) cpus=4 ;;
+  esac
+  [[ "$(uname -o 2>/dev/null)" != Android ]] || cpus=4
+  ((cpus >= 4)) || cpus=4
+  ((cpus <= 8)) || cpus=8
+  printf '%s\n' "$cpus"
+}
+
+jobs=${GIT_TOOLS_TEST_JOBS:-$(default_jobs)}
 case "$jobs" in
   "" | *[!0-9]* | 0*)
     printf 'test/run: GIT_TOOLS_TEST_JOBS must be a positive integer\n' >&2
@@ -76,6 +115,8 @@ esac
 pids=()
 logs=()
 statuses=()
+started=()
+durations=()
 run_root=""
 
 terminate_suite_group() {
@@ -131,17 +172,14 @@ run_root=$(mktemp -d "${TMPDIR:-/tmp}/git-tools-run.XXXXXX") || {
 }
 umask "$old_umask"
 
+# Record a suite's status once it has exited; fail while it is still running.
 finalize_worker() {
-  local index="$1" wait_for_suite="$2" status=0 status_tmp
+  local index="$1" status=0 status_tmp
 
   [[ ! -e "${statuses[$index]}" ]] || return 0
-  if [[ "$wait_for_suite" == 1 ]]; then
-    wait "${pids[$index]}" || status=$?
-  elif kill -0 "${pids[$index]}" 2>/dev/null; then
-    return 1
-  else
-    wait "${pids[$index]}" || status=$?
-  fi
+  ! kill -0 "${pids[$index]}" 2>/dev/null || return 1
+  wait "${pids[$index]}" || status=$?
+  durations[index]=$((SECONDS - started[index]))
   # A failed or signaled suite may have left descendants behind. Successful
   # suites retain their existing responsibility to clean up before returning.
   [[ "$status" == 0 ]] || terminate_suite_group "${pids[$index]}"
@@ -150,41 +188,35 @@ finalize_worker() {
   mv -f -- "$status_tmp" "${statuses[$index]}"
 }
 
-for index in "${!test_files[@]}"; do
+# Wait until fewer than LIMIT suites are running.
+wait_for_workers() {
+  local limit="$1" active index
+
   while :; do
     active=0
-    if ((${#statuses[@]} > 0)); then
-      for prior in "${!statuses[@]}"; do
-        if [[ ! -e "${statuses[$prior]}" ]]; then
-          if ! finalize_worker "$prior" 0; then
-            active=$((active + 1))
-          fi
-        fi
+    if ((${#pids[@]} > 0)); then
+      for index in "${!pids[@]}"; do
+        finalize_worker "$index" || active=$((active + 1))
       done
     fi
-    if ((active < jobs)); then
-      break
-    fi
+    ((active >= limit)) || return 0
     sleep 0.02
   done
+}
 
-  log="$run_root/$index.log"
-  status_file="$run_root/$index.status"
-  logs+=("$log")
-  statuses+=("$status_file")
+for index in "${start_order[@]}"; do
+  wait_for_workers "$jobs"
+  logs[index]="$run_root/$index.log"
+  statuses[index]="$run_root/$index.status"
+  started[index]=$SECONDS
   # Monitor mode gives every background suite its own process group, whose ID
   # is the suite PID recorded here by the runner itself.
   set -m
-  "${test_files[$index]}" >"$log" 2>&1 &
-  pids+=("$!")
+  "${test_files[$index]}" >"${logs[$index]}" 2>&1 &
+  pids[index]=$!
   set +m
 done
-
-if ((${#pids[@]} > 0)); then
-  for index in "${!pids[@]}"; do
-    finalize_worker "$index" 1 || true
-  done
-fi
+wait_for_workers 1
 pids=()
 
 failed=0
@@ -198,5 +230,10 @@ for index in "${!test_files[@]}"; do
     failed=$status
   fi
 done
+
+printf '=== suite times: %s jobs, %s seconds ===\n' "$jobs" "$SECONDS"
+for index in "${!test_files[@]}"; do
+  printf '%5ss %s\n' "${durations[$index]}" "${test_files[$index]#"$ROOT/"}"
+done | sort -rn
 
 exit "$failed"

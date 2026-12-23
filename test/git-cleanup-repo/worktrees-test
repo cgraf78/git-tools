@@ -1,0 +1,1012 @@
+#!/usr/bin/env bash
+# Linked worktrees, worktrees in use, races with other writers, and pruning.
+# shellcheck disable=SC2154 # common.sh sets the shared variables.
+
+set -uo pipefail
+
+# shellcheck source=test/git-cleanup-repo/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
+
+all_repo=$(_clone_remote)
+git -C "$all_repo" switch --quiet -c unmerged
+_commit_file "$all_repo" unmerged.txt unmerged "add unmerged"
+git -C "$all_repo" push -u origin unmerged >/dev/null 2>&1
+git -C "$all_repo" switch --quiet main
+result=$(git -C "$all_repo" cleanup-repo --all 2>&1)
+_assert_contains "all deletes unmerged local branches" \
+  "deleting unmerged (all)" "$result"
+_assert_eq "all preserves only the base branch" "main" "$(_branches "$all_repo")"
+
+worktree_repo=$(_clone_remote)
+git -C "$worktree_repo" switch --quiet -c work
+_commit_file "$worktree_repo" work.txt work "add work"
+git -C "$worktree_repo" switch --quiet main
+worktree_dir=$(_tmpdir)
+rm -rf "$worktree_dir"
+git -C "$worktree_repo" worktree add "$worktree_dir" work >/dev/null 2>&1
+result=$(git -C "$worktree_repo" cleanup-repo --all 2>&1)
+_assert_contains "skips checked-out branches without worktree opt-in" \
+  "skipping work; checked out in worktree $worktree_dir" "$result"
+expected="$(printf 'main\nwork')"
+_assert_eq "branch remains while worktree is kept" "$expected" "$(_branches "$worktree_repo")"
+result=$(git -C "$worktree_repo" cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "remove-worktrees deletes clean checked-out branch" \
+  "deleting work (all)" "$result"
+_assert_contains "remove-worktrees reports each removed worktree" \
+  "removed worktree $worktree_dir" "$result"
+_assert_eq "remove-worktrees deletes worktree branch" "main" \
+  "$(_branches "$worktree_repo")"
+_assert_eq "remove-worktrees removes linked checkout" "missing" \
+  "$(if [[ -e "$worktree_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+
+# A worktree that a live process uses as its working directory stays, with its
+# branch: removing it would strand an idle shell or agent session.
+_in_use_repo() {
+  local repo dir
+
+  repo=$(_clone_remote) || return 1
+  git -C "$repo" switch --quiet -c busy
+  _commit_file "$repo" busy.txt busy "add busy"
+  git -C "$repo" switch --quiet main
+  dir=$(_tmpdir) || return 1
+  rm -rf "$dir"
+  git -C "$repo" worktree add "$dir" busy >/dev/null 2>&1 || return 1
+  mkdir "$dir/sub"
+  printf '%s\t%s\n' "$repo" "$dir"
+}
+
+# Park a process in a directory and wait, with a bounded deadline, until it is
+# there: its marker is written only after the cd succeeds.
+_park() {
+  local dir="$1" marker tries=0
+
+  marker=$(_tmpdir)/parked
+  (cd "$dir" && : >"$marker" && exec sleep 300) &
+  _parked_pid=$!
+  _bg_pids+=("$_parked_pid")
+  while [[ ! -e "$marker" ]] && ((tries < 500)); do
+    sleep 0.01
+    tries=$((tries + 1))
+  done
+  [[ -e "$marker" ]] || printf 'warning: process %s never reached %s\n' \
+    "$_parked_pid" "$dir" >&2
+}
+
+IFS=$'\t' read -r in_use_repo in_use_dir < <(_in_use_repo)
+_park "$in_use_dir"
+in_use_pid=$_parked_pid
+result=$(git -C "$in_use_repo" cleanup-repo --all --remove-worktrees --dry-run 2>&1)
+_assert_contains "dry run skips a worktree a process is parked in" \
+  "skipping busy; worktree is in use by process $in_use_pid: $in_use_dir" "$result"
+result=$(git -C "$in_use_repo" cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "skips a worktree a process is parked in" \
+  "skipping busy; worktree is in use by process $in_use_pid: $in_use_dir" "$result"
+_assert_eq "in-use worktree keeps its branch" "$(printf 'busy\nmain')" \
+  "$(_branches "$in_use_repo")"
+_assert_eq "in-use worktree stays on disk" present \
+  "$(if [[ -d "$in_use_dir" ]]; then printf present; else printf missing; fi)"
+kill "$in_use_pid" 2>/dev/null
+wait "$in_use_pid" 2>/dev/null
+
+IFS=$'\t' read -r in_use_repo in_use_dir < <(_in_use_repo)
+_park "$in_use_dir/sub"
+in_use_pid=$_parked_pid
+result=$(git -C "$in_use_repo" cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "skips a worktree a process uses through a subdirectory" \
+  "skipping busy; worktree is in use by process $in_use_pid: $in_use_dir" "$result"
+kill "$in_use_pid" 2>/dev/null
+wait "$in_use_pid" 2>/dev/null
+
+# The check runs before disposable cache pruning: a live session may be using
+# that cache, so the cache must survive too.
+IFS=$'\t' read -r in_use_repo in_use_dir < <(_in_use_repo)
+mkdir "$in_use_dir/.cache"
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n' \
+  >"$in_use_dir/.cache/CACHEDIR.TAG"
+printf 'warm\n' >"$in_use_dir/.cache/entry"
+_park "$in_use_dir"
+in_use_pid=$_parked_pid
+result=$(git -C "$in_use_repo" cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "a cache-only worktree in use is skipped" \
+  "skipping busy; worktree is in use by process $in_use_pid: $in_use_dir" "$result"
+_assert_eq "an in-use worktree's cache is not pruned" warm \
+  "$(cat "$in_use_dir/.cache/entry" 2>/dev/null)"
+kill "$in_use_pid" 2>/dev/null
+wait "$in_use_pid" 2>/dev/null
+
+# Process views are injected below, so each case controls exactly what is seen.
+in_use_proc=$(_tmpdir)
+in_use_tools=$(_tmpdir)
+cat >"$in_use_tools/lsof" <<'EOF'
+#!/usr/bin/env bash
+[[ -z "${FAKE_LSOF_CWD:-}" ]] && exit 1
+printf 'p4242\nfcwd\nn%s\n' "$FAKE_LSOF_CWD"
+EOF
+chmod +x "$in_use_tools/lsof"
+
+# A working directory that merely shares the worktree's name prefix is a
+# different directory.
+IFS=$'\t' read -r in_use_repo in_use_dir < <(_in_use_repo)
+mkdir -p "$in_use_proc/77" "$in_use_dir-sibling"
+ln -s "$in_use_dir-sibling" "$in_use_proc/77/cwd"
+result=$(cd "$in_use_repo" && GIT_TOOLS_TEST_PROC_ROOT=$in_use_proc \
+  git cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "a sibling path with the same prefix does not count as in use" \
+  "removed worktree $in_use_dir" "$result"
+rm -rf "$in_use_proc/77"
+
+# lsof listing only unrelated directories leaves the worktree removable.
+IFS=$'\t' read -r in_use_repo in_use_dir < <(_in_use_repo)
+result=$(cd "$in_use_repo" && PATH="$in_use_tools:$PATH" \
+  GIT_TOOLS_TEST_PROC_ROOT=$in_use_proc FAKE_LSOF_CWD=$in_use_dir-sibling \
+  git cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "lsof listing only other directories allows removal" \
+  "removed worktree $in_use_dir" "$result"
+
+# lsof escapes some bytes in names; an escaped name that could lead into the
+# worktree counts as a use instead of being compared literally.
+IFS=$'\t' read -r in_use_repo in_use_dir < <(_in_use_repo)
+result=$(cd "$in_use_repo" && PATH="$in_use_tools:$PATH" \
+  GIT_TOOLS_TEST_PROC_ROOT=$in_use_proc \
+  FAKE_LSOF_CWD="$in_use_dir/caf\xc3\xa9" \
+  git cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "an escaped lsof name inside the worktree counts as a use" \
+  "skipping busy; worktree is in use by process 4242: $in_use_dir" "$result"
+result=$(cd "$in_use_repo" && PATH="$in_use_tools:$PATH" \
+  GIT_TOOLS_TEST_PROC_ROOT=$in_use_proc \
+  FAKE_LSOF_CWD="${in_use_dir%/*}/other\twith-tab" \
+  git cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "an escaped lsof name elsewhere does not block removal" \
+  "removed worktree $in_use_dir" "$result"
+
+# A /proc that resolves nothing falls back to lsof.
+IFS=$'\t' read -r in_use_repo in_use_dir < <(_in_use_repo)
+result=$(cd "$in_use_repo" && PATH="$in_use_tools:$PATH" \
+  GIT_TOOLS_TEST_PROC_ROOT=$in_use_proc FAKE_LSOF_CWD=$in_use_dir/sub \
+  git cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "lsof reports a worktree in use when /proc lists nothing" \
+  "skipping busy; worktree is in use by process 4242: $in_use_dir" "$result"
+
+# Without any process view, removal is refused rather than assumed safe.
+result=$(cd "$in_use_repo" && PATH="$in_use_tools:$PATH" \
+  GIT_TOOLS_TEST_PROC_ROOT=$in_use_proc \
+  git cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "an unlistable process view keeps the worktree" \
+  "skipping busy; could not inspect process working directories: $in_use_dir" "$result"
+_assert_eq "an unlistable process view keeps the branch" "$(printf 'busy\nmain')" \
+  "$(_branches "$in_use_repo")"
+
+# Expected-old-OID deletion must preserve a branch that advances after
+# classification but before the ref transaction.
+ref_race_repo=$(_clone_remote)
+git -C "$ref_race_repo" switch --quiet -c ref-race
+_commit_file "$ref_race_repo" race.txt merged "add raced branch"
+git -C "$ref_race_repo" switch --quiet main
+git -C "$ref_race_repo" merge --quiet --no-ff ref-race -m "merge raced branch"
+ref_race_old=$(git -C "$ref_race_repo" rev-parse refs/heads/ref-race)
+ref_race_bin=$(_tmpdir)
+cat >"$ref_race_bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == update-ref && "${2:-}" == --no-deref && "${3:-}" == -d &&
+  "${4:-}" == refs/heads/ref-race ]]; then
+  old=$5
+  tree=$("$GIT_REF_RACE_REAL" rev-parse "$old^{tree}")
+  new=$(printf 'advance raced branch\n' |
+    "$GIT_REF_RACE_REAL" commit-tree "$tree" -p "$old")
+  "$GIT_REF_RACE_REAL" update-ref "$4" "$new" "$old"
+fi
+exec "$GIT_REF_RACE_REAL" "$@"
+EOF
+chmod +x "$ref_race_bin/git"
+ref_race_output=$(cd "$ref_race_repo" &&
+  PATH="$ref_race_bin:$PATH" \
+    GIT_REF_RACE_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main 2>&1)
+ref_race_new=$(git -C "$ref_race_repo" rev-parse refs/heads/ref-race)
+_assert_contains "ref advancement makes exact deletion fail closed" \
+  "exact ref deletion failed" "$ref_race_output"
+if [[ "$ref_race_new" != "$ref_race_old" ]]; then
+  _pass "ref advancement preserves the newer branch tip"
+else
+  _fail "ref advancement preserves the newer branch tip"
+fi
+
+# A clean worktree with an active operation is not safe to remove.
+operation_repo=$(_clone_remote)
+git -C "$operation_repo" switch --quiet -c bisect-work
+_commit_file "$operation_repo" bisect.txt work "add bisect work"
+git -C "$operation_repo" switch --quiet main
+operation_dir=$(_tmpdir)
+rm -rf "$operation_dir"
+git -C "$operation_repo" worktree add --quiet "$operation_dir" bisect-work
+git -C "$operation_dir" bisect start bisect-work main >/dev/null
+operation_output=$(git -C "$operation_repo" cleanup-repo \
+  --all --remove-worktrees 2>&1)
+_assert_contains "active bisect prevents clean worktree removal" \
+  "worktree has active bisect: $operation_dir" "$operation_output"
+_assert_eq "active bisect preserves branch" bisect-work \
+  "$(git -C "$operation_repo" branch --list --format='%(refname:short)' bisect-work)"
+_assert_eq "active bisect preserves worktree" present \
+  "$(if [[ -e "$operation_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+git -C "$operation_dir" bisect reset >/dev/null
+
+# A locked worktree is its owner's request to leave it alone: it stays, with
+# its branch, and Git is never asked to remove it.
+locked_repo=$(_clone_remote)
+git -C "$locked_repo" switch --quiet -c locked-work
+_commit_file "$locked_repo" locked.txt locked "add locked work"
+git -C "$locked_repo" switch --quiet main
+locked_dir=$(_tmpdir)
+rm -rf "$locked_dir"
+git -C "$locked_repo" worktree add --quiet --lock "$locked_dir" locked-work
+locked_output=$(git -C "$locked_repo" cleanup-repo --all --remove-worktrees 2>&1)
+_assert_contains "a locked worktree is skipped as locked" \
+  "skipping locked-work; worktree is locked: $locked_dir" "$locked_output"
+_assert_eq "a locked worktree keeps its branch" locked-work \
+  "$(git -C "$locked_repo" branch --list --format='%(refname:short)' locked-work)"
+
+# Git's own final worktree-remove check must catch a file created after our
+# clean preflight and leave both the worktree and branch intact.
+late_dirty_repo=$(_clone_remote)
+git -C "$late_dirty_repo" switch --quiet -c late-dirty
+_commit_file "$late_dirty_repo" late.txt clean "add late dirty work"
+git -C "$late_dirty_repo" switch --quiet main
+late_dirty_dir=$(_tmpdir)
+rm -rf "$late_dirty_dir"
+git -C "$late_dirty_repo" worktree add --quiet "$late_dirty_dir" late-dirty
+late_dirty_bin=$(_tmpdir)
+cat >"$late_dirty_bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+# Cleanup passes `-c` options before the subcommand, so match the arguments
+# rather than their positions.
+case " $* " in
+  *" worktree remove $GIT_LATE_DIRTY_PATH "*)
+    printf 'late\n' >"$GIT_LATE_DIRTY_PATH/late-untracked.txt"
+    ;;
+esac
+exec "$GIT_LATE_DIRTY_REAL" "$@"
+EOF
+chmod +x "$late_dirty_bin/git"
+late_dirty_output=$(cd "$late_dirty_repo" &&
+  PATH="$late_dirty_bin:$PATH" \
+    GIT_LATE_DIRTY_PATH="$late_dirty_dir" \
+    GIT_LATE_DIRTY_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main --all --remove-worktrees 2>&1)
+_assert_contains "late dirty worktree removal fails closed" \
+  "worktree could not be removed safely: $late_dirty_dir" "$late_dirty_output"
+_assert_eq "late dirty worktree preserves branch" late-dirty \
+  "$(git -C "$late_dirty_repo" branch --list --format='%(refname:short)' late-dirty)"
+_assert_eq "late dirty worktree remains" present \
+  "$(if [[ -e "$late_dirty_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+
+# A repository that hides untracked files from status (as a dotfiles checkout
+# of $HOME does) must not hide a late file from Git's own removal check.
+late_hidden_repo=$(_clone_remote)
+git -C "$late_hidden_repo" config status.showUntrackedFiles no
+git -C "$late_hidden_repo" switch --quiet -c late-hidden
+_commit_file "$late_hidden_repo" late.txt clean "add late hidden work"
+git -C "$late_hidden_repo" switch --quiet main
+late_hidden_dir=$(_tmpdir)
+rm -rf "$late_hidden_dir"
+git -C "$late_hidden_repo" worktree add --quiet "$late_hidden_dir" late-hidden
+late_hidden_output=$(cd "$late_hidden_repo" &&
+  PATH="$late_dirty_bin:$PATH" \
+    GIT_LATE_DIRTY_PATH="$late_hidden_dir" \
+    GIT_LATE_DIRTY_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main --all --remove-worktrees 2>&1)
+_assert_contains "late untracked file stops removal when status hides untracked files" \
+  "worktree could not be removed safely: $late_hidden_dir" "$late_hidden_output"
+_assert_eq "late untracked file survives when status hides untracked files" late \
+  "$(cat "$late_hidden_dir/late-untracked.txt" 2>/dev/null)"
+
+dirty_worktree_repo=$(_clone_remote)
+git -C "$dirty_worktree_repo" switch --quiet -c dirty-work
+_commit_file "$dirty_worktree_repo" dirty-work.txt clean "add dirty work"
+git -C "$dirty_worktree_repo" switch --quiet main
+dirty_worktree_git_dir=$(git -C "$dirty_worktree_repo" rev-parse --absolute-git-dir)
+dirty_worktree_dir=$(_tmpdir)
+rm -rf "$dirty_worktree_dir"
+git -C "$dirty_worktree_repo" worktree add "$dirty_worktree_dir" dirty-work >/dev/null 2>&1
+printf '%s\n' dirty >"$dirty_worktree_dir/dirty-work.txt"
+result=$(
+  GIT_DIR="$dirty_worktree_git_dir" GIT_WORK_TREE="$dirty_worktree_repo" \
+    git cleanup-repo --all --remove-worktrees 2>&1
+)
+_assert_contains "reports dirty linked worktrees without inspecting or removing them" \
+  "skipping dirty-work; worktree has uncommitted changes: $dirty_worktree_dir" "$result"
+_assert_not_contains "does not let git worktree remove reject dirty worktrees" \
+  "fatal:" "$result"
+_assert_eq "dirty worktree branch remains" \
+  "$(printf 'dirty-work\nmain')" "$(_branches "$dirty_worktree_repo")"
+
+# Porcelain v1 emits a second, headerless NUL record for renames. Preserve a
+# renamed worktree without mistaking that continuation record for hidden data
+# or a clean checkout.
+renamed_worktree_repo=$(_clone_remote)
+git -C "$renamed_worktree_repo" switch --quiet -c renamed-work
+_commit_file "$renamed_worktree_repo" old-name.txt clean \
+  "add rename work"
+git -C "$renamed_worktree_repo" switch --quiet main
+renamed_worktree_dir=$(_tmpdir)
+rm -rf "$renamed_worktree_dir"
+git -C "$renamed_worktree_repo" worktree add --quiet \
+  "$renamed_worktree_dir" renamed-work
+git -C "$renamed_worktree_dir" mv old-name.txt new-name.txt
+renamed_worktree_output=$(git -C "$renamed_worktree_repo" cleanup-repo \
+  --all --remove-worktrees 2>&1)
+_assert_contains "tracked rename prevents worktree removal" \
+  "skipping renamed-work; worktree has uncommitted changes: $renamed_worktree_dir" \
+  "$renamed_worktree_output"
+_assert_eq "tracked rename preserves branch" renamed-work \
+  "$(git -C "$renamed_worktree_repo" branch --list \
+    --format='%(refname:short)' renamed-work)"
+_assert_eq "tracked rename preserves linked checkout" present \
+  "$(if [[ -e "$renamed_worktree_dir/new-name.txt" ]]; then printf 'present'; else printf 'missing'; fi)"
+
+# Ignored files are local content even though ordinary porcelain status omits
+# them. Never remove a worktree that contains such files.
+ignored_worktree_repo=$(_clone_remote)
+git -C "$ignored_worktree_repo" switch --quiet -c ignored-work
+_commit_file "$ignored_worktree_repo" .gitignore '*.local' "ignore local files"
+git -C "$ignored_worktree_repo" switch --quiet main
+ignored_worktree_dir=$(_tmpdir)
+rm -rf "$ignored_worktree_dir"
+git -C "$ignored_worktree_repo" worktree add --quiet \
+  "$ignored_worktree_dir" ignored-work
+printf 'private local data\n' >"$ignored_worktree_dir/notes.local"
+ignored_worktree_output=$(git -C "$ignored_worktree_repo" cleanup-repo \
+  --all --remove-worktrees 2>&1)
+_assert_contains "ignored content prevents worktree removal" \
+  "worktree has hidden local content: $ignored_worktree_dir" \
+  "$ignored_worktree_output"
+_assert_eq "ignored content preserves branch" ignored-work \
+  "$(git -C "$ignored_worktree_repo" branch --list --format='%(refname:short)' ignored-work)"
+_assert_eq "ignored content preserves worktree" present \
+  "$(if [[ -e "$ignored_worktree_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+_assert_contains "a hidden-content keep under --all says the branch is not proven merged" \
+  "(untracked or ignored notes.local); it is not proven merged" "$ignored_worktree_output"
+
+# The hidden-content keep names what is in the way, says when the branch is
+# merged anyway, and points at the setting that marks generated entries
+# disposable; the porcelain detail stays the worktree path.
+hw_repo=$(_clone_remote)
+git -C "$hw_repo" switch --quiet -c hw-merged
+_commit_file "$hw_repo" hw.txt hw "add hw-merged"
+git -C "$hw_repo" switch --quiet main
+git -C "$hw_repo" merge --quiet --no-ff hw-merged -m "merge hw-merged"
+git -C "$hw_repo" push --quiet origin main
+hw_dir=$(_tmpdir)
+rm -rf "$hw_dir"
+git -C "$hw_repo" worktree add --quiet "$hw_dir" hw-merged
+printf '.env\nbuild/\n' >>"$hw_repo/.git/info/exclude"
+mkdir -p "$hw_dir/build/obj" "$hw_dir/scratch"
+printf 'x\n' >"$hw_dir/.env"
+printf 'x\n' >"$hw_dir/build/obj/a.o"
+printf 'x\n' >"$hw_dir/scratch/one"
+printf 'x\n' >"$hw_dir/scratch/two"
+printf 'x\n' >"$hw_dir/zz-notes"
+hw_out=$(git -C "$hw_repo" cleanup-repo --remove-worktrees 2>&1)
+_assert_contains "a hidden-content keep names the first entries in the way" \
+  "skipping hw-merged; worktree has hidden local content: $hw_dir (untracked or ignored scratch/, zz-notes, .env, ...); it is proven merged (merged), so only that content keeps it; for generated entries, see cleanupRepo.worktreePrunePath" \
+  "$hw_out"
+hw_out=$(git -C "$hw_repo" cleanup-repo --remove-worktrees --porcelain 2>&1)
+_assert_contains "the hidden-content porcelain record is unchanged" \
+  $'keep-branch\thw-merged\thidden\t'"$hw_dir"$'\n' "$hw_out"$'\n'
+rm -rf "$hw_dir/.env" "$hw_dir/build" "$hw_dir/scratch" "$hw_dir/zz-notes"
+git -C "$hw_dir" update-index --skip-worktree hw.txt
+hw_out=$(git -C "$hw_repo" cleanup-repo --remove-worktrees 2>&1)
+_assert_contains "an index-hidden keep names the flagged entries" \
+  "worktree has hidden local content: $hw_dir (index entries marked skip-worktree or assume-unchanged hw.txt); it is proven merged (merged), so only that content keeps it" \
+  "$hw_out"
+_assert_not_contains "an index-hidden keep does not suggest pruning" \
+  "worktreePrunePath" "$hw_out"
+
+# A top-level directory carrying the standard cache-directory signature is an
+# explicit promise that its contents are disposable. Such a cache must not
+# strand an otherwise removable worktree.
+tagged_cache_repo=$(_clone_remote)
+git -C "$tagged_cache_repo" switch --quiet -c tagged-cache
+_commit_file "$tagged_cache_repo" tagged.txt clean "add tagged cache work"
+git -C "$tagged_cache_repo" switch --quiet main
+tagged_cache_dir=$(_tmpdir)
+rm -rf "$tagged_cache_dir"
+git -C "$tagged_cache_repo" worktree add --quiet \
+  "$tagged_cache_dir" tagged-cache
+mkdir "$tagged_cache_dir/.rumdl_cache"
+printf '%s\n' '*' >"$tagged_cache_dir/.rumdl_cache/.gitignore"
+cat >"$tagged_cache_dir/.rumdl_cache/CACHEDIR.TAG" <<'EOF'
+Signature: 8a477f597d28d172789f06886806bc55
+# This directory contains disposable cache data.
+EOF
+printf 'generated cache\n' >"$tagged_cache_dir/.rumdl_cache/data"
+git -C "$tagged_cache_repo" config --local --add \
+  cleanupRepo.worktreePrunePath .rumdl_cache
+tagged_cache_dry_output=$(git -C "$tagged_cache_repo" cleanup-repo \
+  --all --remove-worktrees --dry-run 2>&1)
+_assert_occurrences "duplicate cache proof produces one dry-run prune" 1 \
+  "would prune disposable worktree entry: $tagged_cache_dir/.rumdl_cache" \
+  "$tagged_cache_dry_output"
+git -C "$tagged_cache_repo" config --local --unset-all \
+  cleanupRepo.worktreePrunePath
+tagged_cache_output=$(git -C "$tagged_cache_repo" cleanup-repo \
+  --all --remove-worktrees 2>&1)
+_assert_contains "standard cache tag permits worktree removal" \
+  "deleting tagged-cache (all)" "$tagged_cache_output"
+_assert_eq "standard cache tag does not strand branch" "" \
+  "$(git -C "$tagged_cache_repo" branch --list --format='%(refname:short)' tagged-cache)"
+_assert_eq "standard cache tag does not strand worktree" missing \
+  "$(if [[ -e "$tagged_cache_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+
+# Caches inside a source directory must not make that source directory
+# disposable. Reproduce the ignored Ruff and Python paths found on NAS.
+nested_cache_repo=$(_clone_remote)
+mkdir "$nested_cache_repo/src"
+_commit_file "$nested_cache_repo" src/module.py 'pass' "add tracked Python source"
+_commit_file "$nested_cache_repo" .gitignore $'.ruff_cache/\n__pycache__/' \
+  "ignore generated caches"
+git -C "$nested_cache_repo" push --quiet origin main
+nested_cache_root=$(_tmpdir)
+nested_cache_fixture() {
+  local wt="$nested_cache_root/$1"
+  git -C "$nested_cache_repo" worktree add --quiet "$wt" -b "$1" main
+  mkdir -p "$wt/src/.ruff_cache" "$wt/src/__pycache__" "$wt/.ruff_cache"
+  # Ruff's actual marker is a signature with no trailing newline.
+  printf '%s' 'Signature: 8a477f597d28d172789f06886806bc55' \
+    >"$wt/src/.ruff_cache/CACHEDIR.TAG"
+  printf '%s' 'Signature: 8a477f597d28d172789f06886806bc55' \
+    >"$wt/.ruff_cache/CACHEDIR.TAG"
+  printf 'cache\n' >"$wt/src/.ruff_cache/data"
+  printf 'bytecode\n' >"$wt/src/__pycache__/module.cpython-314.pyc"
+}
+nested_cache_fixture nested-cache
+nested_cache_dir=$nested_cache_root/nested-cache
+mkdir "$nested_cache_dir/src/.ruff_cache/inner"
+printf '%s\n' 'Signature: 8a477f597d28d172789f06886806bc55' \
+  >"$nested_cache_dir/src/.ruff_cache/inner/CACHEDIR.TAG"
+nested_cache_dry_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nested_cache_dir" --dry-run 2>&1)
+_assert_contains "dry run recognizes nested tagged cache" \
+  "would prune disposable worktree entry: $nested_cache_dir/src/.ruff_cache" \
+  "$nested_cache_dry_output"
+_assert_contains "top-level Ruff tags also work without a trailing newline" \
+  "would prune disposable worktree entry: $nested_cache_dir/.ruff_cache" \
+  "$nested_cache_dry_output"
+_assert_not_contains "an inner marker does not schedule a second deletion" \
+  "would prune disposable worktree entry: $nested_cache_dir/src/.ruff_cache/inner" \
+  "$nested_cache_dry_output"
+_assert_contains "dry run recognizes ignored compiled Python source" \
+  "would prune disposable worktree entry: $nested_cache_dir/src/__pycache__" \
+  "$nested_cache_dry_output"
+_assert_eq "nested cache dry run preserves bytecode" bytecode \
+  "$(cat "$nested_cache_dir/src/__pycache__/module.cpython-314.pyc")"
+nested_cache_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nested_cache_dir" 2>&1)
+_assert_contains "nested generated caches permit worktree removal" \
+  "deleting nested-cache (all)" "$nested_cache_output"
+_assert_eq "nested cache worktree removed" missing \
+  "$(if [[ -e "$nested_cache_dir" ]]; then printf present; else printf missing; fi)"
+_assert_eq "base source unaffected" pass "$(cat "$nested_cache_repo/src/module.py")"
+
+nested_cache_fixture mixed-bytecode
+mixed_bytecode_dir=$nested_cache_root/mixed-bytecode
+printf 'local note\n' >"$mixed_bytecode_dir/src/__pycache__/keep.txt"
+mixed_bytecode_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$mixed_bytecode_dir" 2>&1)
+_assert_contains "a non-bytecode file inside an ignored bytecode directory keeps the worktree" \
+  "worktree has hidden local content: $mixed_bytecode_dir" "$mixed_bytecode_output"
+_assert_eq "mixed bytecode keeps local note" 'local note' \
+  "$(cat "$mixed_bytecode_dir/src/__pycache__/keep.txt")"
+_assert_eq "mixed bytecode prevents pruning the neighboring tagged cache" cache \
+  "$(cat "$mixed_bytecode_dir/src/.ruff_cache/data")"
+
+nested_cache_fixture unknown-bytecode
+unknown_bytecode_dir=$nested_cache_root/unknown-bytecode
+printf 'local data\n' >"$unknown_bytecode_dir/src/__pycache__/unknown.cpython-314.pyc"
+unknown_bytecode_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$unknown_bytecode_dir" 2>&1)
+_assert_contains "bytecode without tracked source remains protected" \
+  "worktree has hidden local content: $unknown_bytecode_dir" "$unknown_bytecode_output"
+_assert_eq "unknown bytecode remains present" 'local data' \
+  "$(cat "$unknown_bytecode_dir/src/__pycache__/unknown.cpython-314.pyc")"
+
+nested_cache_fixture nested-sibling
+nested_sibling_dir=$nested_cache_root/nested-sibling
+printf 'local draft\n' >"$nested_sibling_dir/src/draft.txt"
+nested_sibling_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nested_sibling_dir" 2>&1)
+_assert_contains "an untracked source sibling blocks both nested caches" \
+  "worktree has hidden local content: $nested_sibling_dir" "$nested_sibling_output"
+_assert_eq "source sibling remains present" 'local draft' \
+  "$(cat "$nested_sibling_dir/src/draft.txt")"
+_assert_eq "source sibling prevents tagged-cache pruning" cache \
+  "$(cat "$nested_sibling_dir/src/.ruff_cache/data")"
+_assert_eq "source sibling prevents Python cache pruning" bytecode \
+  "$(cat "$nested_sibling_dir/src/__pycache__/module.cpython-314.pyc")"
+
+nested_cache_fixture symlink-bytecode
+symlink_bytecode_dir=$nested_cache_root/symlink-bytecode
+outside_bytecode_dir=$(_tmpdir)
+printf 'outside data\n' >"$outside_bytecode_dir/local"
+unlink "$symlink_bytecode_dir/src/__pycache__/module.cpython-314.pyc"
+ln -s "$outside_bytecode_dir/local" \
+  "$symlink_bytecode_dir/src/__pycache__/module.cpython-314.pyc"
+symlink_bytecode_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$symlink_bytecode_dir" 2>&1)
+_assert_contains "a bytecode-shaped symlink is protected" \
+  "worktree has hidden local content: $symlink_bytecode_dir" "$symlink_bytecode_output"
+_assert_eq "the outside file behind a bytecode-shaped symlink is untouched" 'outside data' \
+  "$(cat "$outside_bytecode_dir/local")"
+
+nested_cache_fixture nested-repository
+nested_repository_dir=$nested_cache_root/nested-repository
+git init --quiet "$nested_repository_dir/src/.ruff_cache/other-repo"
+nested_repository_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nested_repository_dir" 2>&1)
+_assert_contains "a repository inside a tagged nested cache blocks cleanup" \
+  "worktree has hidden local content: $nested_repository_dir" "$nested_repository_output"
+_assert_eq "a nested repository prevents neighboring bytecode pruning" bytecode \
+  "$(cat "$nested_repository_dir/src/__pycache__/module.cpython-314.pyc")"
+
+nested_cache_fixture nul-cache-tag
+nul_cache_dir=$nested_cache_root/nul-cache-tag
+printf 'Signa\000ture: 8a477f597d28d172789f06886806bc55' \
+  >"$nul_cache_dir/.ruff_cache/CACHEDIR.TAG"
+nul_cache_output=$(git -C "$nested_cache_repo" cleanup-repo \
+  --no-update-base --all --worktree "$nul_cache_dir" 2>&1)
+_assert_contains "NUL bytes cannot masquerade as the exact signature" \
+  "worktree has hidden local content: $nul_cache_dir" "$nul_cache_output"
+_assert_eq "a malformed marker prevents neighboring bytecode pruning" bytecode \
+  "$(cat "$nul_cache_dir/src/__pycache__/module.cpython-314.pyc")"
+
+# Test the Linux mount-table predicate without needing to mount anything in
+# fixtures. Both tagged caches and bytecode delegate to this guard.
+check_cache_mountinfo() (
+  # The library has its own ShellCheck entry. Keep its locals out of the
+  # fixture's analysis because this source runs in a test-only subshell.
+  # shellcheck source=/dev/null
+  . "$ROOT/lib/git-tools-cleanup.sh"
+  _gt_cleanup_cache_mountinfo_safe '/work tree' "/work tree/src/cache"
+)
+for mounted in '/work\040tree/src' '/work\040tree/src/cache' '/work\040tree/src/cache/child'; do
+  mount_status=0
+  printf '6 5 0:2 / %s rw - ext4 root rw\n' "$mounted" |
+    check_cache_mountinfo || mount_status=$?
+  _assert_eq "a mount at $mounted protects a cache" 1 "$mount_status"
+done
+mount_status=0
+printf '%s\n' '5 1 0:2 / /work\040tree rw - ext4 root rw' \
+  '6 5 0:2 / /work\040tree/src/cache-other rw - ext4 root rw' |
+  check_cache_mountinfo || mount_status=$?
+_assert_eq "the checkout filesystem and sibling mounts do not block a cache" 0 "$mount_status"
+
+# Repository owners can opt additional top-level entries into pruning. Keep the
+# policy local to this repository so a user's global config cannot silently
+# broaden deletion in every checkout.
+configured_cache_repo=$(_clone_remote)
+git -C "$configured_cache_repo" switch --quiet -c configured-cache
+_commit_file "$configured_cache_repo" configured.txt clean \
+  "add configured cache work"
+git -C "$configured_cache_repo" switch --quiet main
+configured_cache_dir=$(_tmpdir)
+rm -rf "$configured_cache_dir"
+git -C "$configured_cache_repo" worktree add --quiet \
+  "$configured_cache_dir" configured-cache
+mkdir "$configured_cache_dir/.cache"
+printf 'generated cache\n' >"$configured_cache_dir/.cache/data"
+git -C "$configured_cache_repo" config --local --add \
+  cleanupRepo.worktreePrunePath .cache
+configured_cache_dry_output=$(git -C "$configured_cache_repo" cleanup-repo \
+  --all --remove-worktrees --dry-run 2>&1)
+_assert_contains "dry run reports repo-local worktree pruning" \
+  "would prune disposable worktree entry: $configured_cache_dir/.cache" \
+  "$configured_cache_dry_output"
+_assert_eq "dry run preserves repo-local prune path" present \
+  "$(if [[ -e "$configured_cache_dir/.cache/data" ]]; then printf 'present'; else printf 'missing'; fi)"
+_assert_eq "dry run preserves repo-local worktree" present \
+  "$(if [[ -e "$configured_cache_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+configured_cache_output=$(git -C "$configured_cache_repo" cleanup-repo \
+  --all --remove-worktrees 2>&1)
+_assert_contains "repo-local prune path permits worktree removal" \
+  "deleting configured-cache (all)" "$configured_cache_output"
+_assert_eq "repo-local prune path does not strand branch" "" \
+  "$(git -C "$configured_cache_repo" branch --list --format='%(refname:short)' configured-cache)"
+_assert_eq "repo-local prune path does not strand worktree" missing \
+  "$(if [[ -e "$configured_cache_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+
+# A tag is proof only when its first line carries the exact standard signature.
+# Similar-looking directories remain protected.
+invalid_tag_repo=$(_clone_remote)
+git -C "$invalid_tag_repo" switch --quiet -c invalid-tag
+_commit_file "$invalid_tag_repo" invalid-tag.txt clean "add invalid tag work"
+git -C "$invalid_tag_repo" switch --quiet main
+invalid_tag_dir=$(_tmpdir)
+rm -rf "$invalid_tag_dir"
+git -C "$invalid_tag_repo" worktree add --quiet "$invalid_tag_dir" invalid-tag
+mkdir "$invalid_tag_dir/.cache-data"
+printf '%s\n' 'Signature: not-a-cache-tag' \
+  >"$invalid_tag_dir/.cache-data/CACHEDIR.TAG"
+printf 'local data\n' >"$invalid_tag_dir/.cache-data/data"
+invalid_tag_output=$(git -C "$invalid_tag_repo" cleanup-repo \
+  --all --remove-worktrees 2>&1)
+_assert_contains "invalid cache tag blocks worktree removal" \
+  "worktree has hidden local content: $invalid_tag_dir" "$invalid_tag_output"
+_assert_eq "invalid cache tag preserves branch" invalid-tag \
+  "$(git -C "$invalid_tag_repo" branch --list --format='%(refname:short)' invalid-tag)"
+_assert_eq "invalid cache tag preserves local data" 'local data' \
+  "$(cat "$invalid_tag_dir/.cache-data/data")"
+
+# Discover every hidden path before pruning anything. An unrelated local file
+# must preserve both itself and an otherwise disposable tagged cache.
+mixed_hidden_repo=$(_clone_remote)
+git -C "$mixed_hidden_repo" switch --quiet -c mixed-hidden
+_commit_file "$mixed_hidden_repo" .gitignore '*.local' \
+  "ignore mixed local files"
+git -C "$mixed_hidden_repo" switch --quiet main
+mixed_hidden_dir=$(_tmpdir)
+rm -rf "$mixed_hidden_dir"
+git -C "$mixed_hidden_repo" worktree add --quiet \
+  "$mixed_hidden_dir" mixed-hidden
+mkdir "$mixed_hidden_dir/.rumdl_cache"
+printf '%s\n' '*' >"$mixed_hidden_dir/.rumdl_cache/.gitignore"
+printf '%s\n' 'Signature: 8a477f597d28d172789f06886806bc55' \
+  >"$mixed_hidden_dir/.rumdl_cache/CACHEDIR.TAG"
+printf 'generated cache\n' >"$mixed_hidden_dir/.rumdl_cache/data"
+printf 'private local data\n' >"$mixed_hidden_dir/notes.local"
+mixed_hidden_output=$(git -C "$mixed_hidden_repo" cleanup-repo \
+  --all --remove-worktrees 2>&1)
+_assert_contains "unknown hidden content still blocks tagged-cache cleanup" \
+  "worktree has hidden local content: $mixed_hidden_dir" "$mixed_hidden_output"
+_assert_not_contains "unknown hidden content prevents partial cache pruning" \
+  "pruning disposable worktree entry" "$mixed_hidden_output"
+_assert_eq "unknown hidden content preserves tagged cache" 'generated cache' \
+  "$(cat "$mixed_hidden_dir/.rumdl_cache/data")"
+_assert_eq "unknown hidden content preserves private file" 'private local data' \
+  "$(cat "$mixed_hidden_dir/notes.local")"
+_assert_eq "unknown hidden content preserves branch" mixed-hidden \
+  "$(git -C "$mixed_hidden_repo" branch --list --format='%(refname:short)' mixed-hidden)"
+
+# Command-line and global config are intentionally too broad to authorize
+# deletion in every repository. Only the target repository's local config is
+# accepted.
+global_prune_repo=$(_clone_remote)
+git -C "$global_prune_repo" switch --quiet -c global-prune
+_commit_file "$global_prune_repo" global.txt clean "add global prune work"
+git -C "$global_prune_repo" switch --quiet main
+global_prune_dir=$(_tmpdir)
+rm -rf "$global_prune_dir"
+git -C "$global_prune_repo" worktree add --quiet \
+  "$global_prune_dir" global-prune
+mkdir "$global_prune_dir/.cache"
+printf 'private data\n' >"$global_prune_dir/.cache/data"
+global_prune_output=$(git -C "$global_prune_repo" \
+  -c cleanupRepo.worktreePrunePath=.cache cleanup-repo \
+  --all --remove-worktrees 2>&1)
+_assert_contains "command config cannot authorize worktree pruning" \
+  "worktree has hidden local content: $global_prune_dir" "$global_prune_output"
+_assert_eq "command config preserves cache data" 'private data' \
+  "$(cat "$global_prune_dir/.cache/data")"
+_assert_eq "command config preserves branch" global-prune \
+  "$(git -C "$global_prune_repo" branch --list --format='%(refname:short)' global-prune)"
+
+# Local opt-ins are literal top-level names. Reject traversal, nested paths,
+# separators with platform-dependent meaning, and Git's own administrative
+# entry before fetching or mutating worktrees.
+for invalid_prune_path in ../outside nested/cache 'nested\cache' .git; do
+  invalid_config_repo=$(_clone_remote)
+  git -C "$invalid_config_repo" switch --quiet -c invalid-config
+  _commit_file "$invalid_config_repo" invalid.txt clean \
+    "add invalid config work"
+  git -C "$invalid_config_repo" switch --quiet main
+  invalid_config_dir=$(_tmpdir)
+  rm -rf "$invalid_config_dir"
+  git -C "$invalid_config_repo" worktree add --quiet \
+    "$invalid_config_dir" invalid-config
+  mkdir "$invalid_config_dir/.cache"
+  printf 'private data\n' >"$invalid_config_dir/.cache/data"
+  git -C "$invalid_config_repo" config --local --add \
+    cleanupRepo.worktreePrunePath "$invalid_prune_path"
+  invalid_config_output=$(git -C "$invalid_config_repo" cleanup-repo \
+    --all --remove-worktrees 2>&1)
+  invalid_config_rc=$?
+  _assert_eq "rejects invalid local prune path $invalid_prune_path" 2 \
+    "$invalid_config_rc"
+  _assert_contains "diagnoses invalid local prune path $invalid_prune_path" \
+    "invalid repository-local worktree prune path" "$invalid_config_output"
+  _assert_eq "invalid local prune path preserves branch $invalid_prune_path" \
+    invalid-config \
+    "$(git -C "$invalid_config_repo" branch --list --format='%(refname:short)' invalid-config)"
+  _assert_eq "invalid local prune path preserves data $invalid_prune_path" \
+    'private data' "$(cat "$invalid_config_dir/.cache/data")"
+done
+
+# Prune configuration is irrelevant unless linked-worktree removal is enabled.
+# Invalid deletion authority must not break ordinary branch-only cleanup.
+unused_config_repo=$(_clone_remote)
+git -C "$unused_config_repo" switch --quiet -c unused-config
+_commit_file "$unused_config_repo" unused-config.txt clean \
+  "add unused config work"
+git -C "$unused_config_repo" switch --quiet main
+git -C "$unused_config_repo" config --local --add \
+  cleanupRepo.worktreePrunePath ../outside
+unused_config_output=$(git -C "$unused_config_repo" cleanup-repo --all 2>&1)
+unused_config_rc=$?
+_assert_eq "ordinary cleanup ignores unused prune configuration" 0 \
+  "$unused_config_rc"
+_assert_contains "ordinary cleanup still deletes selected branch" \
+  "deleting unused-config (all)" "$unused_config_output"
+_assert_eq "unused prune configuration does not strand branch" "" \
+  "$(git -C "$unused_config_repo" branch --list \
+    --format='%(refname:short)' unused-config)"
+
+# Repository-local path authorization must be read as one complete, successful
+# NUL-delimited stream. A producer that emits a valid prefix and then fails must
+# not grant partial deletion authority.
+config_read_repo=$(_clone_remote)
+git -C "$config_read_repo" switch --quiet -c config-read-failure
+_commit_file "$config_read_repo" config-read.txt clean \
+  "add config read failure work"
+git -C "$config_read_repo" switch --quiet main
+config_read_dir=$(_tmpdir)
+rm -rf "$config_read_dir"
+git -C "$config_read_repo" worktree add --quiet \
+  "$config_read_dir" config-read-failure
+mkdir "$config_read_dir/.cache"
+printf 'private data\n' >"$config_read_dir/.cache/data"
+git -C "$config_read_repo" config --local --add \
+  cleanupRepo.worktreePrunePath .cache
+config_read_bin=$(_tmpdir)
+config_read_sentinel_capture=$config_read_bin/sentinel
+cat >"$config_read_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == config && "${2:-}" == --local &&
+  "${3:-}" == --null ]]; then
+  printf '%s\n' "${sentinel:-unset}" >"$GIT_CONFIG_READ_SENTINEL_CAPTURE"
+  printf '.cache\0'
+  exit 88
+fi
+exec "$GIT_CONFIG_READ_REAL" "$@"
+EOF
+chmod +x "$config_read_bin/git"
+export sentinel=caller-sentinel
+config_read_output=$(cd "$config_read_repo" &&
+  PATH="$config_read_bin:$PATH" \
+    GIT_CONFIG_READ_SENTINEL_CAPTURE="$config_read_sentinel_capture" \
+    GIT_CONFIG_READ_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main --all --remove-worktrees 2>&1)
+config_read_rc=$?
+unset sentinel
+_assert_eq "partial prune config producer fails cleanup" 2 "$config_read_rc"
+_assert_contains "partial prune config producer is diagnosed" \
+  "could not read repository-local worktree prune paths" "$config_read_output"
+_assert_eq "config completion nonce is not exported to its producer" \
+  caller-sentinel "$(cat "$config_read_sentinel_capture")"
+_assert_eq "partial prune config producer preserves branch" config-read-failure \
+  "$(git -C "$config_read_repo" branch --list --format='%(refname:short)' config-read-failure)"
+_assert_eq "partial prune config producer preserves cache" present \
+  "$(if [[ -e "$config_read_dir/.cache/data" ]]; then printf 'present'; else printf 'missing'; fi)"
+_assert_eq "partial prune config producer preserves worktree" present \
+  "$(if [[ -e "$config_read_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+
+# status.showUntrackedFiles=no is common in large work trees. It must not hide
+# arbitrary untracked data from cleanup's explicit preflight.
+hidden_untracked_repo=$(_clone_remote)
+git -C "$hidden_untracked_repo" switch --quiet -c hidden-untracked
+_commit_file "$hidden_untracked_repo" hidden-untracked.txt clean \
+  "add hidden untracked work"
+git -C "$hidden_untracked_repo" switch --quiet main
+hidden_untracked_dir=$(_tmpdir)
+rm -rf "$hidden_untracked_dir"
+git -C "$hidden_untracked_repo" worktree add --quiet \
+  "$hidden_untracked_dir" hidden-untracked
+printf 'private data\n' >"$hidden_untracked_dir/private-data"
+git -C "$hidden_untracked_repo" config status.showUntrackedFiles no
+hidden_untracked_output=$(git -C "$hidden_untracked_repo" cleanup-repo \
+  --all --remove-worktrees 2>&1)
+_assert_contains "hidden untracked config still protects local data" \
+  "worktree has hidden local content: $hidden_untracked_dir" \
+  "$hidden_untracked_output"
+_assert_not_contains "hidden untracked data is caught before Git removal" \
+  "worktree could not be removed safely" "$hidden_untracked_output"
+_assert_eq "hidden untracked config preserves private data" 'private data' \
+  "$(cat "$hidden_untracked_dir/private-data")"
+
+# A file created outside the configured cache after preflight must survive.
+# The post-prune recheck keeps the branch and worktree even though the explicitly
+# disposable cache itself has already been removed.
+prune_race_repo=$(_clone_remote)
+git -C "$prune_race_repo" switch --quiet -c prune-race
+_commit_file "$prune_race_repo" prune-race.txt clean "add prune race work"
+git -C "$prune_race_repo" switch --quiet main
+prune_race_dir=$(_tmpdir)
+rm -rf "$prune_race_dir"
+git -C "$prune_race_repo" worktree add --quiet "$prune_race_dir" prune-race
+mkdir "$prune_race_dir/.cache"
+printf 'generated cache\n' >"$prune_race_dir/.cache/data"
+git -C "$prune_race_repo" config --local --add \
+  cleanupRepo.worktreePrunePath .cache
+prune_race_bin=$(_tmpdir)
+cat >"$prune_race_bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == -C && "${3:-}" == clean ]]; then
+  printf 'late private data\n' >"$GIT_PRUNE_RACE_PATH/private-data"
+fi
+exec "$GIT_PRUNE_RACE_REAL" "$@"
+EOF
+chmod +x "$prune_race_bin/git"
+prune_race_output=$(cd "$prune_race_repo" &&
+  PATH="$prune_race_bin:$PATH" \
+    GIT_PRUNE_RACE_PATH="$prune_race_dir" \
+    GIT_PRUNE_RACE_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main --all --remove-worktrees 2>&1)
+_assert_contains "post-prune unknown file blocks worktree removal" \
+  "worktree has hidden local content: $prune_race_dir" "$prune_race_output"
+_assert_eq "post-prune unknown file preserves branch" prune-race \
+  "$(git -C "$prune_race_repo" branch --list --format='%(refname:short)' prune-race)"
+_assert_eq "post-prune unknown file survives" 'late private data' \
+  "$(cat "$prune_race_dir/private-data")"
+_assert_eq "explicit cache is pruned before post-prune race is detected" missing \
+  "$(if [[ -e "$prune_race_dir/.cache" ]]; then printf 'present'; else printf 'missing'; fi)"
+
+# A pruning command failure is indeterminate. Preserve the cache, worktree, and
+# branch instead of treating the configured path as if it had disappeared.
+prune_failure_repo=$(_clone_remote)
+git -C "$prune_failure_repo" switch --quiet -c prune-failure
+_commit_file "$prune_failure_repo" prune-failure.txt clean \
+  "add prune failure work"
+git -C "$prune_failure_repo" switch --quiet main
+prune_failure_dir=$(_tmpdir)
+rm -rf "$prune_failure_dir"
+git -C "$prune_failure_repo" worktree add --quiet \
+  "$prune_failure_dir" prune-failure
+mkdir "$prune_failure_dir/.cache"
+printf 'generated cache\n' >"$prune_failure_dir/.cache/data"
+git -C "$prune_failure_repo" config --local --add \
+  cleanupRepo.worktreePrunePath .cache
+prune_failure_bin=$(_tmpdir)
+cat >"$prune_failure_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -C && "${3:-}" == clean ]]; then
+  exit 88
+fi
+exec "$GIT_PRUNE_FAILURE_REAL" "$@"
+EOF
+chmod +x "$prune_failure_bin/git"
+prune_failure_output=$(cd "$prune_failure_repo" &&
+  PATH="$prune_failure_bin:$PATH" \
+    GIT_PRUNE_FAILURE_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main --all --remove-worktrees 2>&1)
+_assert_contains "prune failure blocks worktree removal" \
+  "disposable entry could not be pruned safely: $prune_failure_dir" \
+  "$prune_failure_output"
+_assert_eq "prune failure preserves branch" prune-failure \
+  "$(git -C "$prune_failure_repo" branch --list --format='%(refname:short)' prune-failure)"
+_assert_eq "prune failure preserves cache data" 'generated cache' \
+  "$(cat "$prune_failure_dir/.cache/data")"
+_assert_eq "prune failure preserves worktree" present \
+  "$(if [[ -e "$prune_failure_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+
+# A configured name is a literal entry, not a Git pathspec pattern. If a file
+# appears after preflight, metacharacters in the configured name must not let
+# the bounded clean consume that unrelated file.
+literal_prune_repo=$(_clone_remote)
+git -C "$literal_prune_repo" switch --quiet -c literal-prune
+_commit_file "$literal_prune_repo" literal-prune.txt clean \
+  "add literal prune work"
+git -C "$literal_prune_repo" switch --quiet main
+literal_prune_dir=$(_tmpdir)
+rm -rf "$literal_prune_dir"
+git -C "$literal_prune_repo" worktree add --quiet \
+  "$literal_prune_dir" literal-prune
+mkdir "$literal_prune_dir/:(top)"
+printf 'generated cache\n' >"$literal_prune_dir/:(top)/data"
+git -C "$literal_prune_repo" config --local --add \
+  cleanupRepo.worktreePrunePath ':(top)'
+literal_prune_bin=$(_tmpdir)
+cat >"$literal_prune_bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == -C && "${3:-}" == clean ]]; then
+  mkdir "$GIT_LITERAL_PRUNE_PATH/cache-secret"
+  printf 'late private data\n' \
+    >"$GIT_LITERAL_PRUNE_PATH/cache-secret/private-data"
+fi
+exec "$GIT_LITERAL_PRUNE_REAL" "$@"
+EOF
+chmod +x "$literal_prune_bin/git"
+literal_prune_output=$(cd "$literal_prune_repo" &&
+  PATH="$literal_prune_bin:$PATH" \
+    GIT_LITERAL_PRUNE_PATH="$literal_prune_dir" \
+    GIT_LITERAL_PRUNE_REAL="$GIT_TOOLS_TEST_REAL_GIT" \
+    "$ROOT/bin/git-cleanup-repo" --base main --all --remove-worktrees 2>&1)
+_assert_contains "post-preflight pathspec neighbor blocks removal" \
+  "worktree has hidden local content: $literal_prune_dir" \
+  "$literal_prune_output"
+_assert_eq "literal prune preserves pathspec neighbor" 'late private data' \
+  "$(cat "$literal_prune_dir/cache-secret/private-data" 2>/dev/null)"
+_assert_eq "literal prune removes only configured entry" missing \
+  "$(if [[ -e "$literal_prune_dir/:(top)" ]]; then printf 'present'; else printf 'missing'; fi)"
+_assert_eq "literal prune preserves branch after race" literal-prune \
+  "$(git -C "$literal_prune_repo" branch --list --format='%(refname:short)' literal-prune)"
+
+# Index flags can hide modified tracked files from status. Both skip-worktree
+# and assume-unchanged must make automatic worktree removal ineligible.
+for hidden_mode in skip-worktree assume-unchanged; do
+  hidden_worktree_repo=$(_clone_remote)
+  git -C "$hidden_worktree_repo" switch --quiet -c "hidden-$hidden_mode"
+  _commit_file "$hidden_worktree_repo" hidden.txt baseline \
+    "add $hidden_mode fixture"
+  git -C "$hidden_worktree_repo" switch --quiet main
+  hidden_worktree_dir=$(_tmpdir)
+  rm -rf "$hidden_worktree_dir"
+  git -C "$hidden_worktree_repo" worktree add --quiet \
+    "$hidden_worktree_dir" "hidden-$hidden_mode"
+  git -C "$hidden_worktree_dir" update-index "--$hidden_mode" hidden.txt
+  printf 'hidden local edit\n' >"$hidden_worktree_dir/hidden.txt"
+  hidden_worktree_output=$(git -C "$hidden_worktree_repo" cleanup-repo \
+    --all --remove-worktrees 2>&1)
+  _assert_contains "$hidden_mode prevents worktree removal" \
+    "worktree has hidden local content: $hidden_worktree_dir" \
+    "$hidden_worktree_output"
+  _assert_eq "$hidden_mode preserves branch" "hidden-$hidden_mode" \
+    "$(git -C "$hidden_worktree_repo" branch --list --format='%(refname:short)' "hidden-$hidden_mode")"
+  _assert_eq "$hidden_mode preserves worktree" present \
+    "$(if [[ -e "$hidden_worktree_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
+done
+
+corrupt_worktree_repo=$(_clone_remote)
+git -C "$corrupt_worktree_repo" switch --quiet -c corrupt-work
+_commit_file "$corrupt_worktree_repo" corrupt-work.txt clean "add corrupt work"
+git -C "$corrupt_worktree_repo" switch --quiet main
+corrupt_worktree_git_dir=$(git -C "$corrupt_worktree_repo" rev-parse --absolute-git-dir)
+corrupt_worktree_dir=$(_tmpdir)
+rm -rf "$corrupt_worktree_dir"
+git -C "$corrupt_worktree_repo" worktree add "$corrupt_worktree_dir" corrupt-work >/dev/null 2>&1
+printf 'gitdir: /nonexistent/gitdir\n' >"$corrupt_worktree_dir/.git"
+result=$(
+  GIT_DIR="$corrupt_worktree_git_dir" GIT_WORK_TREE="$corrupt_worktree_repo" \
+    git cleanup-repo --all --remove-worktrees 2>&1
+)
+_assert_contains "reports corrupt linked worktrees without inspecting or removing them" \
+  "skipping corrupt-work; could not inspect worktree operation state: $corrupt_worktree_dir" "$result"
+_assert_not_contains "does not remove corrupt worktrees after failed status" \
+  "fatal:" "$result"
+_assert_eq "corrupt worktree branch remains" \
+  "$(printf 'corrupt-work\nmain')" "$(_branches "$corrupt_worktree_repo")"
+
+dirty_repo=$(_clone_remote)
+printf 'dirty\n' >"$dirty_repo/dirty.txt"
+result=$(git -C "$dirty_repo" cleanup-repo 2>&1 || true)
+_assert_contains "refuses dirty worktrees" "worktree must be clean" "$result"
+dirty_rc=0
+result=$(git -C "$dirty_repo" cleanup-repo --dry-run 2>&1) || dirty_rc=$?
+_assert_eq "dry run refuses a dirty worktree like the real run" 2 "$dirty_rc"
+_assert_contains "dry run reports the refusal it would make" \
+  "would refuse: worktree must be clean before cleanup" "$result"
+_assert_not_contains "dry run plans nothing for a dirty worktree" \
+  "would delete" "$result"
+
+# Every refusal the real run makes before changing anything is a dry-run
+# refusal with the same exit status, such as an active operation.
+op_repo=$(_clone_remote)
+git -C "$op_repo" switch --quiet -c topic
+git -C "$op_repo" commit --quiet --allow-empty -m one
+git -C "$op_repo" rebase --quiet --exec false HEAD~1 >/dev/null 2>&1
+for op_mode in real dry; do
+  op_args=()
+  op_prefix=""
+  if [[ "$op_mode" == dry ]]; then
+    op_args=(--dry-run)
+    op_prefix="would refuse: "
+  fi
+  op_rc=0
+  result=$(git -C "$op_repo" cleanup-repo ${op_args[@]+"${op_args[@]}"} 2>&1) ||
+    op_rc=$?
+  _assert_eq "active operation: $op_mode run exits 2" 2 "$op_rc"
+  _assert_contains "active operation: $op_mode run reports why" \
+    "${op_prefix}repository already has an active rebase" "$result"
+done
+
+gt_test_part_finish "$_failures"

@@ -49,6 +49,13 @@ program	test/extras-test
 program	test/git-absorb-and-rebase-test
 program	test/git-branch-audit-test
 program	test/git-cleanup-repo-test
+program	test/git-cleanup-repo/base-update-test
+program	test/git-cleanup-repo/common.sh
+program	test/git-cleanup-repo/content-proof-test
+program	test/git-cleanup-repo/pull-requests-test
+program	test/git-cleanup-repo/unattended-test
+program	test/git-cleanup-repo/unique-commits-test
+program	test/git-cleanup-repo/worktrees-test
 program	test/git-pr-checks-test
 program	test/git-pr-land-stack-test
 program	test/git-pr-land-test
@@ -69,6 +76,7 @@ program	test/launcher-bootstrap-test
 program	test/lib/default-signals.sh
 program	test/lib/fake-gh-no-ci.sh
 program	test/lib/hermetic-git.sh
+program	test/lib/suite-parts.sh
 program	test/lib/test-temp.sh
 program	test/run
 program	test/runner-test

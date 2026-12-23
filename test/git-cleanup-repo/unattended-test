@@ -1,0 +1,1219 @@
+#!/usr/bin/env bash
+# Hardening for unattended callers.
+# shellcheck disable=SC2154 # common.sh sets the shared variables.
+
+set -uo pipefail
+
+# shellcheck source=test/git-cleanup-repo/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
+_fake_github || exit 1
+
+# --- Hardening for unattended callers ---
+
+# A deletion is reported only once it happened: a failed one is reported
+# exactly once, as a kept branch.
+refail_repo=$(_clone_remote)
+git -C "$refail_repo" switch --quiet -c refail
+_commit_file "$refail_repo" refail.txt refail "add refail"
+git -C "$refail_repo" switch --quiet main
+git -C "$refail_repo" merge --quiet --no-ff refail -m "merge refail"
+git -C "$refail_repo" push --quiet origin main
+chmod 555 "$refail_repo/.git/refs/heads"
+result=$(git -C "$refail_repo" cleanup-repo --porcelain 2>&1)
+chmod 755 "$refail_repo/.git/refs/heads"
+if [[ -w "$refail_repo/.git/refs" && "$(id -u)" != 0 ]]; then
+  _assert_not_contains "a failed deletion is never reported as deleted" \
+    $'delete-branch\trefail' "$result"
+  _assert_contains "a failed deletion is reported as a kept branch" \
+    $'keep-branch\trefail\tref-delete-failed\t' "$result"
+fi
+
+if command -v jq >/dev/null 2>&1; then
+  # A requested retirement cannot vouch that no open pull request holds the
+  # branch; when that lookup was wanted but failed, the checkout stays.
+  unknown_repo=$(_github_clone)
+  git -C "$unknown_repo" switch --quiet -c unknown-pr
+  _commit_file "$unknown_repo" u.txt u "unknown pr work"
+  git -C "$unknown_repo" switch --quiet main
+  unknown_dir="$(_tmpdir)/unknown"
+  git -C "$unknown_repo" worktree add --quiet "$unknown_dir" unknown-pr
+  result=$(cd "$unknown_repo" && PATH="$gh_bin:$PATH" FAKE_GH_DIR=$gh_dir FAKE_GH_FAIL=1 \
+    git cleanup-repo --porcelain --retire-worktree "$unknown_dir" 2>&1)
+  _assert_contains "a failed pull request lookup keeps a requested worktree" \
+    $'keep-worktree\t'"$unknown_dir"$'\tpr-unknown\tunknown-pr' "$result"
+  _assert_contains "a failed pull request lookup is reported on the branch" \
+    $'keep-branch\tunknown-pr\tpr-unknown\t' "$result"
+  result=$(cd "$unknown_repo" && PATH="$gh_bin:$PATH" FAKE_GH_DIR=$gh_dir \
+    git cleanup-repo --porcelain --retire-worktree "$unknown_dir" 2>&1)
+  _assert_contains "a complete lookup lets the request retire it" \
+    $'remove-worktree\t'"$unknown_dir"$'\trequested\tunknown-pr' "$result"
+
+  # A gone upstream says the remote branch was retired, not that every local
+  # commit reached it. When GitHub has never seen the tip (its 422 for the
+  # commit) or the lookup failed, --gone keeps the branch; a published tip
+  # whose remote branch is gone still goes.
+  _gone_followup_repo() {
+    local repo
+
+    repo=$(_github_clone) || return 1
+    git -C "$repo" switch --quiet -c "$1"
+    _commit_file "$repo" "$1.txt" one "published work"
+    git -C "$repo" push --quiet -u origin "$1"
+    git -C "$repo" push --quiet origin --delete "$1"
+    if [[ "${2:-}" == followup ]]; then
+      _commit_file "$repo" "$1.txt" two "follow-up after the remote branch went"
+    fi
+    git -C "$repo" switch --quiet main
+    printf '%s\n' "$repo"
+  }
+  unp_repo=$(_gone_followup_repo unpushed-followup followup)
+  unp_tip=$(git -C "$unp_repo" rev-parse refs/heads/unpushed-followup)
+  printf '[{"message":"No commit found for SHA","status":"422"}]\n' \
+    >"$gh_dir/commits-$unp_tip.json.fail"
+  for unp_gone in --gone ""; do
+    unp_rc=0
+    result=$(cd "$unp_repo" && PATH="$gh_bin:$PATH" FAKE_GH_DIR=$gh_dir \
+      git cleanup-repo --porcelain $unp_gone 2>&1) || unp_rc=$?
+    _assert_eq "an unpublished tip behind a gone upstream exits 0 (${unp_gone:-no --gone})" 0 "$unp_rc"
+    _assert_contains "an unpublished tip behind a gone upstream is kept (${unp_gone:-no --gone})" \
+      $'keep-branch\tunpushed-followup\tunpublished\t\n' "$result"$'\n'
+  done
+  _assert_eq "the unpublished follow-up commit survives --gone" "$unp_tip" \
+    "$(git -C "$unp_repo" rev-parse -q --verify refs/heads/unpushed-followup)"
+  # Its selected worktree is not retired on the gone upstream either.
+  unp_wt="$(_tmpdir)/unp"
+  git -C "$unp_repo" worktree add --quiet "$unp_wt" unpushed-followup
+  result=$(cd "$unp_repo" && PATH="$gh_bin:$PATH" FAKE_GH_DIR=$gh_dir \
+    git cleanup-repo --porcelain --worktree "$unp_wt" 2>&1)
+  _assert_contains "an unpublished branch's selected worktree carries unpublished" \
+    $'keep-worktree\t'"$unp_wt"$'\tunpublished\tunpushed-followup' "$result"
+  result=$(cd "$unp_repo" && PATH="$gh_bin:$PATH" FAKE_GH_DIR=$gh_dir \
+    git cleanup-repo --gone 2>&1)
+  _assert_contains "the unpublished keep says the commits were never pushed" \
+    "keeping unpushed-followup; merge not proven; its upstream is gone, but GitHub has no record of its tip" \
+    "$result"
+  rm -f "$gh_dir/commits-$unp_tip.json.fail"
+
+  pu_gone_repo=$(_gone_followup_repo lookup-failed followup)
+  result=$(cd "$pu_gone_repo" && PATH="$gh_bin:$PATH" FAKE_GH_DIR=$gh_dir \
+    FAKE_GH_FAIL=1 git cleanup-repo --porcelain --gone 2>&1)
+  _assert_contains "a failed lookup keeps a gone-upstream branch from --gone" \
+    $'keep-branch\tlookup-failed\tpr-unknown\t' "$result"
+  _assert_contains "the failed-lookup branch survives --gone" lookup-failed \
+    "$(_branches "$pu_gone_repo")"
+  pu_gone_wt="$(_tmpdir)/pu-gone"
+  git -C "$pu_gone_repo" worktree add --quiet "$pu_gone_wt" lookup-failed
+  result=$(cd "$pu_gone_repo" && PATH="$gh_bin:$PATH" FAKE_GH_DIR=$gh_dir \
+    FAKE_GH_FAIL=1 git cleanup-repo --porcelain --gone --worktree "$pu_gone_wt" 2>&1)
+  _assert_contains "a failed lookup keeps a gone-upstream branch's selected worktree" \
+    $'keep-worktree\t'"$pu_gone_wt"$'\tpr-unknown\tlookup-failed' "$result"
+
+  # GitHub not knowing a tip proves nothing about --gone for a branch whose
+  # upstream is not gone: it stays an ordinary unproven branch.
+  np_repo=$(_github_clone)
+  git -C "$np_repo" switch --quiet -c never-pushed
+  _commit_file "$np_repo" np.txt np "never pushed"
+  np_tip=$(git -C "$np_repo" rev-parse HEAD)
+  git -C "$np_repo" switch --quiet main
+  printf '[{"message":"No commit found for SHA","status":"422"}]\n' \
+    >"$gh_dir/commits-$np_tip.json.fail"
+  result=$(cd "$np_repo" && PATH="$gh_bin:$PATH" FAKE_GH_DIR=$gh_dir \
+    git cleanup-repo --porcelain --gone 2>&1)
+  _assert_contains "an unknown tip without a gone upstream is merge-unproven" \
+    $'keep-branch\tnever-pushed\tmerge-unproven\tno-upstream' "$result"
+  rm -f "$gh_dir/commits-$np_tip.json.fail"
+
+  pub_gone_repo=$(_gone_followup_repo published-gone)
+  result=$(cd "$pub_gone_repo" && PATH="$gh_bin:$PATH" FAKE_GH_DIR=$gh_dir \
+    git cleanup-repo --porcelain --gone 2>&1)
+  _assert_contains "a published tip behind a gone upstream still goes with --gone" \
+    $'delete-branch\tpublished-gone\tupstream-gone\t' "$result"
+
+  # Pull request evidence is advisory: only a complete, well-formed
+  # observation of the exact commit on the pinned base counts. These cases
+  # drive gt_cleanup_pr_lineage directly with a mocked gh.
+  lineage_out=$(
+    repo=$(_tmpdir)
+    _git_init "$repo"
+    git -C "$repo" commit -q --allow-empty -m seed
+    target=$(git -C "$repo" rev-parse HEAD)
+    git -C "$repo" commit -q --allow-empty -m merged
+    base=$(git -C "$repo" rev-parse HEAD)
+    cd "$repo" || exit 1
+    # shellcheck source=../../lib/git-tools-base.sh
+    . "$ROOT/lib/git-tools-base.sh"
+    # shellcheck source=../../lib/git-tools-cleanup.sh
+    . "$ROOT/lib/git-tools-cleanup.sh"
+    # Called by gt_cleanup_pr_lineage in place of the real client.
+    # shellcheck disable=SC2329
+    # An if chain, not `case`: Bash 3.2 cannot parse a bare `pattern)` case
+    # arm inside a command substitution, and shfmt strips the leading-paren
+    # form that would work.
+    gh() {
+      if [[ "$*" == *'/commits/'*'/pulls'* ]]; then
+        printf '%s\n' "$pulls"
+        return "${pull_error:-0}"
+      elif [[ "$*" == *'/pulls/'*'/commits'* ]]; then
+        printf '%s\n' "$mock_members"
+        return "${member_error:-0}"
+      elif [[ "$*" == *'repos/owner/repo/pulls '* ]]; then
+        printf '%s\n' "$mock_named"
+        return "${named_error:-0}"
+      fi
+      return 1
+    }
+    record() {
+      pulls=$(jq -cn --arg merge "$base" \
+        '[[{number:7,state:"closed",merged_at:"2026-01-01",merge_commit_sha:$merge,
+          base:{ref:"main",repo:{full_name:"owner/repo"}}}]]')
+      mock_members=$(jq -cn --arg target "$target" '[[{sha:$target}]]')
+      mock_named='[[]]'
+      pull_error=0 member_error=0 named_error=0
+    }
+    proof() {
+      local tip=${1:-$target} pinned=${2:-$base}
+      printf '%s|' "$(gt_cleanup_pr_lineage github.com owner/repo feature "$tip" "$pinned" main)"
+    }
+    record
+    proof
+    pulls=$(jq '.[0] += [.[0][0] | .number=8 | .state="open" | .merged_at=null]' <<<"$pulls")
+    proof
+    record
+    proof "${target}a"
+    pulls=$(jq '.[0][0].base.repo.full_name="other/repo"' <<<"$pulls")
+    proof
+    record
+    pulls=$(jq '.[0][0].base.ref="develop"' <<<"$pulls")
+    proof
+    record
+    pulls=$(jq '.[0][0].merge_commit_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' <<<"$pulls")
+    proof
+    record
+    proof "$target" "$target"
+    record
+    mock_members='[[]]'
+    proof
+    record
+    proof "$base" "$base"
+    record
+    pulls=$(jq '.[0][0].merged_at=null | .[0][0].merge_commit_sha=null' <<<"$pulls")
+    proof
+    record
+    pulls='[[]]'
+    proof
+    record
+    named_error=1
+    proof
+    record
+    pulls='[{"status":"422"}]'
+    pull_error=1
+    proof
+    record
+    mock_named=$(jq '.[0][0].merged_at=null | .[0][0].merge_commit_sha=null |
+      .[0][0].head={ref:"feature",repo:{full_name:"owner/repo"}}' <<<"$pulls")
+    pulls='[[]]'
+    proof
+    mock_named=$(jq '.[0][0].state="open"' <<<"$mock_named")
+    pulls='[{"status":"422"}]'
+    pull_error=1
+    proof "$base" "$base"
+    record
+    mock_named='[[{"head":{}}]]'
+    proof
+    record
+    pull_error=1
+    proof
+    record
+    member_error=1
+    proof
+    record
+    pulls='{malformed'
+    proof
+    record
+    mock_members='{}'
+    proof
+    record
+    pulls=$(jq '.[0][0].number="7"' <<<"$pulls")
+    proof
+    record
+    pulls=$(jq '[[.[0][0]], []]' <<<"$pulls")
+    mock_members=$(jq '[[], .[0]]' <<<"$mock_members")
+    proof
+    record
+    pulls="$pulls $pulls"
+    proof
+  )
+  lineage_expected='merged	7|open	8||none	-|none	-	7	develop|none	-|none	-|none	-|none	-|closed	7|none	-||unpublished	-|closed	7|open	7|||||||merged	7||'
+  _assert_eq "pull request evidence needs a complete exact observation on the pinned base" \
+    "$lineage_expected" "$lineage_out"
+else
+  printf 'skip - pull request evidence cases need jq\n'
+fi
+
+# A symbolic ref under refs/heads is an alias, not a branch: deleting it by
+# name would delete its target. Neither the alias nor its target goes, even
+# with --all and even when the target is checked out elsewhere.
+sy_repo=$(_clone_remote)
+git -C "$sy_repo" switch --quiet -c feat
+_commit_file "$sy_repo" feat.txt feat "unpushed feat"
+git -C "$sy_repo" switch --quiet main
+sy_wt=$(_tmpdir)
+rm -rf "$sy_wt"
+git -C "$sy_repo" worktree add --quiet "$sy_wt" feat
+git -C "$sy_repo" symbolic-ref refs/heads/alias refs/heads/feat
+sy_feat=$(git -C "$sy_repo" rev-parse refs/heads/feat)
+sy_rc=0
+sy_out=$(git -C "$sy_repo" cleanup-repo --no-update-base --all --porcelain 2>/dev/null) ||
+  sy_rc=$?
+_assert_eq "an --all sweep beside an alias exits 0" 0 "$sy_rc"
+_assert_not_contains "a symbolic branch alias is never deleted" \
+  $'delete-branch\talias' "$sy_out"
+# feat is also checked out elsewhere, which alone would keep it; the symref
+# record shows the alias is what keeps it.
+_assert_contains "an alias's target is kept as symref, not merely checked out" \
+  $'keep-branch\tfeat\tsymref\talias' "$sy_out"
+_assert_not_contains "an alias gets no record of its own" $'\talias\t' "$sy_out"
+_assert_eq "a symbolic alias's target survives --all" \
+  "$sy_feat" "$(git -C "$sy_repo" rev-parse -q --verify refs/heads/feat)"
+_assert_eq "the alias itself survives" refs/heads/feat \
+  "$(git -C "$sy_repo" symbolic-ref refs/heads/alias)"
+
+# The base itself behind an alias (master -> main) stays too.
+sy_base_repo=$(_clone_remote)
+git -C "$sy_base_repo" symbolic-ref refs/heads/master refs/heads/main
+_commit_file "$sy_base_repo" unpushed.txt unpushed "unpushed on main"
+sy_main=$(git -C "$sy_base_repo" rev-parse refs/heads/main)
+sy_rc=0
+sy_out=$(git -C "$sy_base_repo" cleanup-repo --all --porcelain 2>/dev/null) || sy_rc=$?
+_assert_eq "an --all sweep beside an alias of the base exits 0" 0 "$sy_rc"
+_assert_eq "an alias of the base never deletes the base" \
+  "$sy_main" "$(git -C "$sy_base_repo" rev-parse -q --verify refs/heads/main)"
+# --no-deref would delete only the alias, so the base surviving does not show
+# the alias was skipped; the alias surviving, unreported, does.
+_assert_eq "an alias of the base survives --all" refs/heads/main \
+  "$(git -C "$sy_base_repo" symbolic-ref -q refs/heads/master)"
+_assert_not_contains "an alias of the base is not a deletion candidate" \
+  $'\tmaster\t' "$sy_out"
+
+# A committed CACHEDIR.TAG marks a source directory, not a cache, so a
+# worktree's untracked work there is never pruned.
+ct_repo=$(_clone_remote)
+mkdir -p "$ct_repo/src"
+printf 'int main;\n' >"$ct_repo/src/main.c"
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n' >"$ct_repo/src/CACHEDIR.TAG"
+git -C "$ct_repo" add src
+git -C "$ct_repo" commit --quiet -m "add src with a committed tag"
+git -C "$ct_repo" push --quiet origin main
+ct_wt=$(_tmpdir)
+rm -rf "$ct_wt"
+git -C "$ct_repo" worktree add --quiet "$ct_wt" -b ct-feat
+printf 'work\n' >"$ct_wt/src/new_feature.c"
+ct_out=$(git -C "$ct_repo" cleanup-repo --no-update-base --worktree "$ct_wt" --porcelain 2>/dev/null)
+_assert_contains "a tracked directory with a tag keeps the worktree" \
+  $'keep-worktree\t'"$ct_wt"$'\thidden' "$ct_out"
+_assert_eq "untracked work beside a committed tag survives" work \
+  "$(cat "$ct_wt/src/new_feature.c" 2>/dev/null)"
+
+# Updating the base never overwrites an ignored file with a newly tracked one.
+ig_repo=$(_clone_remote)
+mkdir -p "$ig_repo/.git/info"
+printf '.env\n' >>"$ig_repo/.git/info/exclude"
+printf 'SECRET=local\n' >"$ig_repo/.env"
+ig_other=$(_tmpdir)
+git clone --quiet "$(git -C "$ig_repo" remote get-url origin)" "$ig_other" 2>/dev/null
+git -C "$ig_other" config user.email test@test.com
+git -C "$ig_other" config user.name Test
+_commit_file "$ig_other" .env "REMOTE=1" "track .env"
+git -C "$ig_other" push --quiet origin main
+git -C "$ig_repo" switch --quiet -c ig-feat
+ig_rc=0
+ig_out=$(git -C "$ig_repo" cleanup-repo 2>&1) || ig_rc=$?
+_assert_eq "a base update that would overwrite an ignored file stops" 2 "$ig_rc"
+_assert_contains "the stop names the base and the cause" \
+  "could not fast-forward main; Git refused" "$ig_out"
+_assert_eq "the ignored file is untouched" "SECRET=local" "$(cat "$ig_repo/.env")"
+_assert_eq "the checkout is back on its branch" refs/heads/ig-feat \
+  "$(git -C "$ig_repo" symbolic-ref HEAD)"
+# The same refusal when the switch itself would overwrite: a local base that
+# already tracks the file.
+ig2_repo=$(_clone_remote)
+ig2_other=$(_tmpdir)
+git clone --quiet "$(git -C "$ig2_repo" remote get-url origin)" "$ig2_other" 2>/dev/null
+git -C "$ig2_other" config user.email test@test.com
+git -C "$ig2_other" config user.name Test
+_commit_file "$ig2_other" .env "REMOTE=1" "track .env"
+git -C "$ig2_other" push --quiet origin main
+git -C "$ig2_repo" pull --quiet --ff-only origin main
+git -C "$ig2_repo" switch --quiet -c ig2-feat HEAD~1
+mkdir -p "$ig2_repo/.git/info"
+printf '.env\n' >>"$ig2_repo/.git/info/exclude"
+printf 'SECRET=local\n' >"$ig2_repo/.env"
+ig_rc=0
+ig_out=$(git -C "$ig2_repo" cleanup-repo 2>&1) || ig_rc=$?
+_assert_eq "a switch that would overwrite an ignored file stops" 2 "$ig_rc"
+_assert_contains "the switch refusal names the base" \
+  "could not switch to main; Git refused" "$ig_out"
+_assert_eq "the ignored file survives a refused switch" "SECRET=local" "$(cat "$ig2_repo/.env")"
+_assert_eq "a refused switch leaves the checkout on its branch" refs/heads/ig2-feat \
+  "$(git -C "$ig2_repo" symbolic-ref HEAD)"
+
+# --gone never selects a branch whose upstream was a remote default: the
+# default was renamed, and the local branch may hold unpushed work.
+gd_repo=$(_clone_remote)
+git -C "$gd_repo" push --quiet origin main:master
+git -C "$gd_repo" switch --quiet -c master --track origin/master 2>/dev/null ||
+  git -C "$gd_repo" switch --quiet -c master origin/master
+git -C "$gd_repo" branch --quiet --set-upstream-to=origin/master master
+_commit_file "$gd_repo" unpushed.txt unpushed "unpushed on master"
+git -C "$gd_repo" switch --quiet main
+git -C "$gd_repo" push --quiet origin --delete master
+git -C "$gd_repo" fetch --quiet --prune origin
+gd_out=$(git -C "$gd_repo" cleanup-repo --no-update-base --gone --porcelain 2>/dev/null)
+_assert_not_contains "--gone keeps a branch whose remote default upstream is gone" \
+  $'delete-branch\tmaster' "$gd_out"
+_assert_contains "the old default with unpushed work survives --gone" master \
+  "$(_branches "$gd_repo")"
+
+# --remote names the remote to prove against; an empty one is rejected.
+rm_repo=$(_porcelain_repo)
+git -C "$rm_repo" remote rename origin upstream
+rm_rc=0
+rm_out=$(git -C "$rm_repo" cleanup-repo --no-update-base --remote upstream --base main \
+  --porcelain 2>&1) || rm_rc=$?
+_assert_eq "--remote proves against the named remote" 0 "$rm_rc"
+_assert_contains "--remote deletes a branch merged on that remote" \
+  $'delete-branch\tmerged\tmerged' "$rm_out"
+rm_rc=0
+rm_out=$(git -C "$rm_repo" cleanup-repo --no-update-base -r "" 2>&1) || rm_rc=$?
+_assert_eq "an empty separate --remote is rejected" 2 "$rm_rc"
+_assert_contains "an empty separate --remote names the option" "-r requires a value" "$rm_out"
+
+# --interface-version answers outside a repository and before anything else.
+iv_rc=0
+iv_out=$(cd "$(_tmpdir)" && git-cleanup-repo --interface-version 2>&1) || iv_rc=$?
+_assert_eq "--interface-version exits 0 outside a repository" 0 "$iv_rc"
+case "$iv_out" in
+  '' | *[!0-9]*) _assert_eq "--interface-version prints an integer" integer "$iv_out" ;;
+  *) _assert_eq "--interface-version prints an integer" integer integer ;;
+esac
+
+# Git refuses to remove a worktree with a populated submodule, so the gate
+# keeps it up front: a dry run must not promise what every real run fails.
+sm_sub=$(_clone_remote)
+sm_repo=$(_clone_remote)
+git -C "$sm_repo" -c protocol.file.allow=always submodule --quiet add \
+  "$(git -C "$sm_sub" remote get-url origin)" sub >/dev/null 2>&1
+git -C "$sm_repo" commit --quiet -m "add submodule"
+git -C "$sm_repo" push --quiet origin main
+sm_wt=$(_tmpdir)
+rm -rf "$sm_wt"
+git -C "$sm_repo" worktree add --quiet "$sm_wt" -b sm-feat
+git -C "$sm_wt" -c protocol.file.allow=always submodule --quiet update --init >/dev/null 2>&1
+for sm_mode in --dry-run ""; do
+  sm_out=$(git -C "$sm_repo" cleanup-repo --no-update-base --worktree "$sm_wt" \
+    --porcelain ${sm_mode:+"$sm_mode"} 2>/dev/null)
+  _assert_contains "a worktree with a populated submodule is kept (${sm_mode:-real})" \
+    $'keep-worktree\t'"$sm_wt"$'\tsubmodule' "$sm_out"
+done
+_assert_eq "the submodule worktree survives" true \
+  "$([[ -e "$sm_wt/sub/.git" ]] && echo true || echo false)"
+
+# An explicit --remove-worktrees alongside --worktree removes every eligible
+# worktree, not only the listed one.
+rw_repo=$(_clone_remote)
+for rw_branch in rw-one rw-two; do
+  git -C "$rw_repo" switch --quiet -c "$rw_branch"
+  _commit_file "$rw_repo" "$rw_branch.txt" "$rw_branch" "add $rw_branch"
+  git -C "$rw_repo" switch --quiet main
+  git -C "$rw_repo" merge --quiet --no-ff "$rw_branch" -m "merge $rw_branch"
+done
+git -C "$rw_repo" push --quiet origin main
+rw_one=$(_tmpdir)
+rw_two=$(_tmpdir)
+rm -rf "$rw_one" "$rw_two"
+git -C "$rw_repo" worktree add --quiet "$rw_one" rw-one
+git -C "$rw_repo" worktree add --quiet "$rw_two" rw-two
+rw_out=$(git -C "$rw_repo" cleanup-repo --no-update-base --remove-worktrees \
+  --worktree "$rw_one" --porcelain 2>/dev/null)
+_assert_contains "an explicit --remove-worktrees still removes unlisted worktrees" \
+  $'remove-worktree\t'"$rw_two" "$rw_out"
+
+# A branch a symbolic ref points at is kept, and says so.
+st_repo=$(_clone_remote)
+git -C "$st_repo" switch --quiet -c st-landed
+_commit_file "$st_repo" landed.txt landed "add st-landed"
+git -C "$st_repo" switch --quiet main
+git -C "$st_repo" merge --quiet --no-ff st-landed -m "merge st-landed"
+git -C "$st_repo" push --quiet origin main
+git -C "$st_repo" symbolic-ref refs/heads/alias refs/heads/st-landed
+st_out=$(git -C "$st_repo" cleanup-repo --no-update-base --porcelain 2>/dev/null)
+_assert_contains "a merged branch behind an alias is kept as symref" \
+  $'keep-branch\tst-landed\tsymref\talias' "$st_out"
+st_out=$(git -C "$st_repo" cleanup-repo --no-update-base 2>&1)
+_assert_contains "one alias reads in the singular" \
+  "keeping st-landed; the symbolic ref alias points at it" "$st_out"
+_assert_contains "the aliased branch survives" st-landed "$(_branches "$st_repo")"
+
+# A base checked out in another worktree is left not updated, not overwritten,
+# when its fast-forward would overwrite an ignored file.
+igw_repo=$(_clone_remote)
+git -C "$igw_repo" switch --quiet -c igw-feat
+igw_wt=$(_tmpdir)
+rm -rf "$igw_wt"
+git -C "$igw_repo" worktree add --quiet "$igw_wt" main
+mkdir -p "$igw_repo/.git/info"
+printf '.env\n' >>"$igw_repo/.git/info/exclude"
+printf 'SECRET=local\n' >"$igw_wt/.env"
+igw_other=$(_tmpdir)
+git clone --quiet "$(git -C "$igw_repo" remote get-url origin)" "$igw_other" 2>/dev/null
+git -C "$igw_other" config user.email test@test.com
+git -C "$igw_other" config user.name Test
+_commit_file "$igw_other" .env "REMOTE=1" "track .env"
+git -C "$igw_other" push --quiet origin main
+igw_rc=0
+igw_out=$(git -C "$igw_repo" cleanup-repo 2>&1) || igw_rc=$?
+_assert_eq "a refused base fast-forward in another worktree still exits 0" 0 "$igw_rc"
+_assert_contains "the summary says the base was not updated" "main not updated" "$igw_out"
+_assert_eq "the other worktree's ignored file survives" "SECRET=local" "$(cat "$igw_wt/.env")"
+
+# A dry run predicts Git refusing the base update for an ignored file, so it
+# stops for the same reason as the real run.
+igd_repo=$(_clone_remote)
+mkdir -p "$igd_repo/.git/info"
+printf '.env\n' >>"$igd_repo/.git/info/exclude"
+printf 'SECRET=local\n' >"$igd_repo/.env"
+igd_other=$(_tmpdir)
+git clone --quiet "$(git -C "$igd_repo" remote get-url origin)" "$igd_other" 2>/dev/null
+git -C "$igd_other" config user.email test@test.com
+git -C "$igd_other" config user.name Test
+_commit_file "$igd_other" .env "REMOTE=1" "track .env"
+git -C "$igd_other" push --quiet origin main
+git -C "$igd_repo" switch --quiet -c igd-feat
+igd_rc=0
+git -C "$igd_repo" cleanup-repo --dry-run >/dev/null 2>&1 || igd_rc=$?
+_assert_eq "a dry run predicts an ignored-file refusal" 2 "$igd_rc"
+igd_rc=0
+git -C "$igd_repo" cleanup-repo >/dev/null 2>&1 || igd_rc=$?
+_assert_eq "the real run refuses it" 2 "$igd_rc"
+_assert_eq "the dry and real runs leave the ignored file alone" "SECRET=local" \
+  "$(cat "$igd_repo/.env")"
+
+# An unborn current branch has nothing to switch back to: refuse up front.
+ub_repo=$(_clone_remote)
+git -C "$ub_repo" switch --quiet --orphan newwork
+ub_rc=0
+ub_out=$(git -C "$ub_repo" cleanup-repo 2>&1) || ub_rc=$?
+_assert_eq "an unborn current branch stops the base update" 2 "$ub_rc"
+_assert_contains "the stop names the unborn branch" \
+  "current branch newwork has no commits yet" "$ub_out"
+_assert_eq "the checkout stays on the unborn branch" refs/heads/newwork \
+  "$(git -C "$ub_repo" symbolic-ref HEAD)"
+
+# A gone default-branch upstream is no evidence for retiring a selected
+# worktree either, and the message says why --gone skips it.
+rdw_repo=$(_clone_remote)
+git -C "$rdw_repo" push --quiet origin main:master
+git -C "$rdw_repo" fetch --quiet origin
+git -C "$rdw_repo" branch --quiet master origin/master
+git -C "$rdw_repo" branch --quiet --set-upstream-to=origin/master master
+rdw_wt=$(_tmpdir)
+rm -rf "$rdw_wt"
+git -C "$rdw_repo" worktree add --quiet "$rdw_wt" master
+_commit_file "$rdw_wt" unpushed.txt unpushed "unpushed on master"
+git -C "$rdw_repo" push --quiet origin --delete master
+git -C "$rdw_repo" fetch --quiet --prune origin
+rdw_rc=0
+rdw_err=$(_tmpdir)/stderr
+rdw_out=$(git -C "$rdw_repo" cleanup-repo --no-update-base --worktree "$rdw_wt" \
+  --porcelain 2>"$rdw_err") || rdw_rc=$?
+_assert_eq "a gone default upstream worktree selection exits 0" 0 "$rdw_rc"
+_assert_eq "a gone default upstream worktree selection prints no diagnostics" "" \
+  "$(cat "$rdw_err")"
+_assert_not_contains "a gone default upstream never retires its worktree" \
+  $'remove-worktree\t'"$rdw_wt" "$rdw_out"
+_assert_contains "a gone default upstream keeps its worktree as unproven" \
+  $'keep-worktree\t'"$rdw_wt"$'\tmerge-unproven\tmaster' "$rdw_out"
+rdw_out=$(git -C "$rdw_repo" cleanup-repo --no-update-base --gone 2>&1)
+_assert_contains "the keep message says --gone never selects a renamed default" \
+  "so --gone never selects it" "$rdw_out"
+rdw_out=$(git -C "$rdw_repo" cleanup-repo --no-update-base --porcelain 2>/dev/null)
+_assert_contains "a renamed default's gone upstream has its own detail" \
+  $'keep-branch\tmaster\tmerge-unproven\tdefault-upstream-gone' "$rdw_out"
+
+# --gone also protects whatever the remote's recorded HEAD named, such as a
+# renamed `develop`.
+dv_repo=$(_clone_remote)
+git -C "$dv_repo" push --quiet origin main:develop
+git -C "$dv_repo" fetch --quiet origin
+git -C "$dv_repo" branch --quiet develop origin/develop
+git -C "$dv_repo" branch --quiet --set-upstream-to=origin/develop develop
+git -C "$dv_repo" switch --quiet develop
+_commit_file "$dv_repo" unpushed.txt unpushed "unpushed on develop"
+git -C "$dv_repo" switch --quiet main
+git -C "$dv_repo" config remote.origin.followRemoteHEAD never
+git -C "$dv_repo" push --quiet origin --delete develop
+git -C "$dv_repo" fetch --quiet --prune origin
+git -C "$dv_repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/develop
+dv_rc=0
+dv_err=$(_tmpdir)/stderr
+dv_out=$(git -C "$dv_repo" cleanup-repo --no-update-base --base main --gone \
+  --porcelain 2>"$dv_err") || dv_rc=$?
+_assert_eq "a --gone sweep beside a renamed develop exits 0" 0 "$dv_rc"
+_assert_eq "a --gone sweep beside a renamed develop prints no diagnostics" "" \
+  "$(cat "$dv_err")"
+_assert_not_contains "--gone keeps the branch the remote's HEAD named" \
+  $'delete-branch\tdevelop' "$dv_out"
+_assert_contains "the branch the remote's HEAD named reads as a renamed default" \
+  $'keep-branch\tdevelop\tmerge-unproven\tdefault-upstream-gone' "$dv_out"
+
+# A branch tracking the base itself gets a message that says so.
+tb_repo=$(_clone_remote)
+git -C "$tb_repo" switch --quiet -c tb-feat --track origin/main
+_commit_file "$tb_repo" tb.txt tb "tb work"
+git -C "$tb_repo" switch --quiet main
+tb_out=$(git -C "$tb_repo" cleanup-repo --no-update-base 2>&1)
+_assert_contains "a branch tracking the base says so" \
+  "keeping tb-feat; merge not proven; it tracks the base origin/main" "$tb_out"
+
+# Git refuses to remove a worktree with a populated submodule even without
+# a modules directory (a submodule cloned by hand at its gitlink path).
+gl_sub=$(_clone_remote)
+gl_repo=$(_clone_remote)
+git -C "$gl_repo" -c protocol.file.allow=always submodule --quiet add \
+  "$(git -C "$gl_sub" remote get-url origin)" sub >/dev/null 2>&1
+git -C "$gl_repo" commit --quiet -m "add submodule"
+git -C "$gl_repo" push --quiet origin main
+gl_wt=$(_tmpdir)
+rm -rf "$gl_wt"
+git -C "$gl_repo" worktree add --quiet "$gl_wt" -b gl-feat
+rmdir "$gl_wt/sub" 2>/dev/null || true
+git clone --quiet "$(git -C "$gl_sub" remote get-url origin)" "$gl_wt/sub" 2>/dev/null
+_assert_eq "the gitlink fixture has no modules directory" false \
+  "$([[ -d "$(git -C "$gl_wt" rev-parse --absolute-git-dir)/modules" ]] && echo true || echo false)"
+gl_out=$(git -C "$gl_repo" cleanup-repo --no-update-base --worktree "$gl_wt" \
+  --porcelain 2>/dev/null)
+_assert_contains "a populated gitlink alone keeps the worktree" \
+  $'keep-worktree\t'"$gl_wt"$'\tsubmodule' "$gl_out"
+
+# A selected worktree on a branch an alias points at carries symref, and the
+# human summary counts that kept branch.
+sw_repo=$(_clone_remote)
+git -C "$sw_repo" switch --quiet -c sw-feat
+_commit_file "$sw_repo" sw.txt sw "add sw-feat"
+git -C "$sw_repo" switch --quiet main
+git -C "$sw_repo" merge --quiet --no-ff sw-feat -m "merge sw-feat"
+git -C "$sw_repo" push --quiet origin main
+git -C "$sw_repo" symbolic-ref refs/heads/alias1 refs/heads/sw-feat
+git -C "$sw_repo" symbolic-ref refs/heads/alias2 refs/heads/sw-feat
+sw_wt=$(_tmpdir)
+rm -rf "$sw_wt"
+git -C "$sw_repo" worktree add --quiet "$sw_wt" sw-feat
+sw_out=$(git -C "$sw_repo" cleanup-repo --no-update-base --worktree "$sw_wt" \
+  --porcelain 2>/dev/null)
+_assert_contains "two aliases are listed space-separated" \
+  $'keep-branch\tsw-feat\tsymref\talias1 alias2' "$sw_out"
+_assert_contains "the aliased branch's worktree carries symref" \
+  $'keep-worktree\t'"$sw_wt"$'\tsymref\tsw-feat' "$sw_out"
+sw_out=$(git -C "$sw_repo" cleanup-repo --no-update-base 2>&1)
+_assert_contains "the summary counts the aliased branch as kept" "skipped 1" "$sw_out"
+_assert_contains "two aliases read in the plural" \
+  "keeping sw-feat; the symbolic refs alias1 alias2 point at it" "$sw_out"
+_assert_contains "a summary of no deletions reads in the plural" \
+  "deleted 0 local branches" "$sw_out"
+
+# The base behind an alias gets no record of its own, and neither does the
+# alias.
+sb_rc=0
+sb_out=$(git -C "$sy_base_repo" cleanup-repo --no-update-base --porcelain 2>/dev/null) ||
+  sb_rc=$?
+_assert_eq "a sweep with the base behind an alias exits 0" 0 "$sb_rc"
+_assert_eq "neither the base nor its alias is reported" "" "$sb_out"
+
+# A worktree whose submodule was deinitialized keeps only modules/, which
+# Git still refuses to remove.
+md_sub=$(_clone_remote)
+md_repo=$(_clone_remote)
+git -C "$md_repo" -c protocol.file.allow=always submodule --quiet add \
+  "$(git -C "$md_sub" remote get-url origin)" sub >/dev/null 2>&1
+git -C "$md_repo" commit --quiet -m "add submodule"
+git -C "$md_repo" push --quiet origin main
+md_wt=$(_tmpdir)
+rm -rf "$md_wt"
+git -C "$md_repo" worktree add --quiet "$md_wt" -b md-feat
+git -C "$md_wt" -c protocol.file.allow=always submodule --quiet update --init >/dev/null 2>&1
+git -C "$md_wt" submodule --quiet deinit -f sub >/dev/null 2>&1
+_assert_eq "the deinit fixture has no populated submodule" false \
+  "$([[ -e "$md_wt/sub/.git" ]] && echo true || echo false)"
+md_out=$(git -C "$md_repo" cleanup-repo --no-update-base --worktree "$md_wt" \
+  --porcelain 2>/dev/null)
+_assert_contains "a modules directory alone keeps the worktree" \
+  $'keep-worktree\t'"$md_wt"$'\tsubmodule' "$md_out"
+
+# An unpopulated submodule's directory is invisible to status, and Git
+# removes it with the worktree, so a file a user left there keeps the
+# worktree; an empty one, as `git worktree add` leaves it, does not.
+up_sub=$(_clone_remote)
+up_repo=$(_clone_remote)
+git -C "$up_repo" -c protocol.file.allow=always submodule --quiet add \
+  "$(git -C "$up_sub" remote get-url origin)" sub >/dev/null 2>&1
+git -C "$up_repo" commit --quiet -m "add submodule"
+git -C "$up_repo" push --quiet origin main
+up_wt=$(_tmpdir)
+up_empty=$(_tmpdir)
+up_dot=$(_tmpdir)
+rm -rf "$up_wt" "$up_empty" "$up_dot"
+git -C "$up_repo" worktree add --quiet "$up_wt" -b up-feat
+git -C "$up_repo" worktree add --quiet "$up_empty" -b up-empty
+git -C "$up_repo" worktree add --quiet "$up_dot" -b up-dot
+printf 'notes\n' >"$up_wt/sub/notes.txt"
+printf 'notes\n' >"$up_dot/sub/.notes"
+_assert_eq "the unpopulated submodule fixture looks clean to status" "" \
+  "$(git -C "$up_wt" status --porcelain --ignored)"
+for up_mode in --dry-run ""; do
+  up_out=$(git -C "$up_repo" cleanup-repo --no-update-base --worktree "$up_wt" \
+    --worktree "$up_empty" --worktree "$up_dot" --porcelain ${up_mode:+"$up_mode"} \
+    2>/dev/null)
+  _assert_contains "a file in an unpopulated submodule directory keeps the worktree (${up_mode:-real})" \
+    $'keep-worktree\t'"$up_wt"$'\tsubmodule' "$up_out"
+  _assert_contains "a hidden file in an unpopulated submodule directory keeps the worktree (${up_mode:-real})" \
+    $'keep-worktree\t'"$up_dot"$'\tsubmodule' "$up_out"
+done
+_assert_eq "the hidden file in the unpopulated submodule directory survives" notes \
+  "$(cat "$up_dot/sub/.notes" 2>/dev/null)"
+_assert_eq "the file in the unpopulated submodule directory survives" notes \
+  "$(cat "$up_wt/sub/notes.txt" 2>/dev/null)"
+_assert_contains "an empty unpopulated submodule directory does not keep the worktree" \
+  $'remove-worktree\t'"$up_empty"$'\tmerged\tup-empty' "$up_out"
+
+# Creating a missing local base never overwrites an ignored file either.
+nc_repo=$(_clone_remote)
+nc_other=$(_tmpdir)
+git clone --quiet "$(git -C "$nc_repo" remote get-url origin)" "$nc_other" 2>/dev/null
+git -C "$nc_other" config user.email test@test.com
+git -C "$nc_other" config user.name Test
+_commit_file "$nc_other" .env "REMOTE=1" "track .env"
+git -C "$nc_other" push --quiet origin main
+git -C "$nc_repo" switch --quiet -c nc-feat
+git -C "$nc_repo" branch --quiet -D main
+mkdir -p "$nc_repo/.git/info"
+printf '.env\n' >>"$nc_repo/.git/info/exclude"
+printf 'SECRET=local\n' >"$nc_repo/.env"
+nc_rc=0
+git -C "$nc_repo" cleanup-repo >/dev/null 2>&1 || nc_rc=$?
+_assert_eq "creating the base over an ignored file stops" 2 "$nc_rc"
+_assert_eq "no base branch is left behind" "" \
+  "$(git -C "$nc_repo" branch --list main)"
+_assert_eq "the ignored file survives a refused base creation" "SECRET=local" \
+  "$(cat "$nc_repo/.env")"
+
+# A refused fast-forward from a detached HEAD returns to that commit.
+dh_repo=$(_clone_remote)
+dh_other=$(_tmpdir)
+git clone --quiet "$(git -C "$dh_repo" remote get-url origin)" "$dh_other" 2>/dev/null
+git -C "$dh_other" config user.email test@test.com
+git -C "$dh_other" config user.name Test
+_commit_file "$dh_other" .env "REMOTE=1" "track .env"
+git -C "$dh_other" push --quiet origin main
+dh_head=$(git -C "$dh_repo" rev-parse HEAD)
+git -C "$dh_repo" switch --quiet --detach
+mkdir -p "$dh_repo/.git/info"
+printf '.env\n' >>"$dh_repo/.git/info/exclude"
+printf 'SECRET=local\n' >"$dh_repo/.env"
+dh_rc=0
+git -C "$dh_repo" cleanup-repo >/dev/null 2>&1 || dh_rc=$?
+_assert_eq "a refused fast-forward from a detached HEAD stops" 2 "$dh_rc"
+_assert_eq "the checkout is back on the detached commit" "$dh_head" \
+  "$(git -C "$dh_repo" rev-parse HEAD)"
+_assert_eq "it is still detached" "" "$(git -C "$dh_repo" symbolic-ref -q HEAD || true)"
+
+# The dry-run update predictor refuses only for an untracked or ignored file
+# in the way, and agrees with the real run otherwise.
+dp_new() {
+  local repo other
+  repo=$(_clone_remote)
+  other=$(_tmpdir)
+  git clone --quiet "$(git -C "$repo" remote get-url origin)" "$other" 2>/dev/null
+  git -C "$other" config user.email test@test.com
+  git -C "$other" config user.name Test
+  printf '%s\t%s\n' "$repo" "$other"
+}
+# A harmless remote commit with the base checked out in another worktree: the
+# dry run still predicts the fast-forward.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+git -C "$dp_repo" switch --quiet -c dp-feat
+dp_wt=$(_tmpdir)
+rm -rf "$dp_wt"
+git -C "$dp_repo" worktree add --quiet "$dp_wt" main
+_commit_file "$dp_other" harmless.txt h "harmless remote commit"
+git -C "$dp_other" push --quiet origin main
+dp_out=$(git -C "$dp_repo" cleanup-repo --dry-run 2>&1)
+_assert_not_contains "a dry run predicts the other worktree's fast-forward" \
+  "main not updated" "$dp_out"
+# An ignored file where the base adds a directory below it blocks.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+_commit_file "$dp_other" foo/bar.txt b "add foo/bar"
+git -C "$dp_other" push --quiet origin main
+mkdir -p "$dp_repo/.git/info"
+printf 'foo\n' >>"$dp_repo/.git/info/exclude"
+printf 'local\n' >"$dp_repo/foo"
+git -C "$dp_repo" switch --quiet -c dp-feat
+dp_rc=0
+git -C "$dp_repo" cleanup-repo --dry-run >/dev/null 2>&1 || dp_rc=$?
+_assert_eq "an ignored file above an added path makes the dry run refuse" 2 "$dp_rc"
+# A tracked file that becomes a directory is Git's to replace.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+_commit_file "$dp_repo" config c "add config file"
+git -C "$dp_repo" push --quiet origin main
+git -C "$dp_other" pull --quiet --ff-only origin main
+git -C "$dp_other" rm --quiet config
+_commit_file "$dp_other" config/a a "config becomes a directory"
+git -C "$dp_other" push --quiet origin main
+git -C "$dp_repo" switch --quiet -c dp-feat
+dp_rc=0
+git -C "$dp_repo" cleanup-repo --dry-run >/dev/null 2>&1 || dp_rc=$?
+_assert_eq "a type change does not make the dry run refuse" 0 "$dp_rc"
+dp_rc=0
+git -C "$dp_repo" cleanup-repo >/dev/null 2>&1 || dp_rc=$?
+_assert_eq "the real run agrees on the type change" 0 "$dp_rc"
+# An unborn base branch: the dry run agrees with the real run creating it.
+ub2_remote=$(_tmpdir)
+git init --quiet --bare --initial-branch=main "$ub2_remote"
+ub2_seed=$(_tmpdir)
+_git_init "$ub2_seed"
+_commit_file "$ub2_seed" README.md base base
+git -C "$ub2_seed" push --quiet "$ub2_remote" main 2>/dev/null
+ub2_repo=$(_tmpdir)
+_git_init "$ub2_repo"
+git -C "$ub2_repo" remote add origin "$ub2_remote"
+ub2_rc=0
+git -C "$ub2_repo" cleanup-repo --base main --dry-run >/dev/null 2>&1 || ub2_rc=$?
+_assert_eq "a dry run on an unborn base branch does not refuse" 0 "$ub2_rc"
+
+# dry_vs_real <label> <expected-status> <repo> [args...]: the dry run and the
+# real run end with the same status.
+dry_vs_real() {
+  local label="$1" want="$2" repo="$3" rc
+  shift 3
+  rc=0
+  git -C "$repo" cleanup-repo --dry-run "$@" >/dev/null 2>&1 || rc=$?
+  _assert_eq "$label (dry run)" "$want" "$rc"
+  rc=0
+  git -C "$repo" cleanup-repo "$@" >/dev/null 2>&1 || rc=$?
+  _assert_eq "$label (real run)" "$want" "$rc"
+}
+# An ignored file at a path the remote adds, in the other worktree that has
+# the base checked out: both runs leave the base not updated.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+git -C "$dp_repo" switch --quiet -c dp-feat
+dp_wt=$(_tmpdir)
+rm -rf "$dp_wt"
+git -C "$dp_repo" worktree add --quiet "$dp_wt" main
+mkdir -p "$dp_repo/.git/info"
+printf '.env\n' >>"$dp_repo/.git/info/exclude"
+printf 'local\n' >"$dp_wt/.env"
+_commit_file "$dp_other" .env remote "track .env"
+git -C "$dp_other" push --quiet origin main
+dp_out=$(git -C "$dp_repo" cleanup-repo --dry-run 2>&1)
+_assert_contains "a dry run predicts the other worktree's refused fast-forward" \
+  "main not updated" "$dp_out"
+dp_out=$(git -C "$dp_repo" cleanup-repo 2>&1)
+_assert_contains "the real run leaves it not updated too" "main not updated" "$dp_out"
+# An ignored file inside a directory the base adds files to does not block.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+mkdir -p "$dp_repo/.git/info" "$dp_repo/build"
+printf 'build/*.o\n' >>"$dp_repo/.git/info/exclude"
+printf 'obj\n' >"$dp_repo/build/x.o"
+_commit_file "$dp_other" build/README r "add build/README"
+git -C "$dp_other" push --quiet origin main
+git -C "$dp_repo" switch --quiet -c dp-feat
+dry_vs_real "an ignored file inside an added directory does not block" 0 "$dp_repo"
+# An unborn current branch that is the base, with an ignored file at a path
+# the remote adds: both runs refuse to create the base over it.
+ub3_remote=$(_tmpdir)
+git init --quiet --bare --initial-branch=main "$ub3_remote"
+ub3_seed=$(_tmpdir)
+_git_init "$ub3_seed"
+_commit_file "$ub3_seed" .env remote "track .env"
+git -C "$ub3_seed" push --quiet "$ub3_remote" main 2>/dev/null
+ub3_repo=$(_tmpdir)
+_git_init "$ub3_repo"
+git -C "$ub3_repo" remote add origin "$ub3_remote"
+printf '.env\n' >>"$ub3_repo/.git/info/exclude"
+printf 'local\n' >"$ub3_repo/.env"
+dry_vs_real "an unborn base over an ignored file refuses" 2 "$ub3_repo" --base main
+# The switch to an existing local base that tracks an ignored file: both runs
+# refuse.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+_commit_file "$dp_other" .env remote "track .env"
+git -C "$dp_other" push --quiet origin main
+git -C "$dp_repo" pull --quiet --ff-only origin main
+git -C "$dp_repo" switch --quiet -c dp-feat HEAD~1
+mkdir -p "$dp_repo/.git/info"
+printf '.env\n' >>"$dp_repo/.git/info/exclude"
+printf 'local\n' >"$dp_repo/.env"
+dry_vs_real "switching to a local base that tracks an ignored file refuses" 2 "$dp_repo"
+# A local base ahead of the remote that stopped tracking .env: the
+# fast-forward is a no-op, so neither run refuses.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+_commit_file "$dp_repo" .env tracked "track .env"
+git -C "$dp_repo" push --quiet origin main
+git -C "$dp_repo" rm --quiet --cached .env
+printf '.env\n' >"$dp_repo/.gitignore"
+git -C "$dp_repo" add .gitignore
+git -C "$dp_repo" commit --quiet -m "untrack .env"
+git -C "$dp_repo" switch --quiet -c dp-feat
+dry_vs_real "a local base ahead of the remote does not refuse" 0 "$dp_repo"
+# A newline in an added path is read whole.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+dp_nl=$'odd\nname'
+printf 'remote\n' >"$dp_other/$dp_nl"
+git -C "$dp_other" add -- "$dp_nl"
+git -C "$dp_other" commit --quiet -m "add a newline path"
+git -C "$dp_other" push --quiet origin main
+printf 'local\n' >"$dp_repo/$dp_nl"
+git -C "$dp_repo" switch --quiet -c dp-feat
+dry_vs_real "an untracked file at an added newline path refuses" 2 "$dp_repo"
+# A gitlink added over an untracked directory: Git leaves the directory, so
+# neither run refuses.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+dp_link=$(git -C "$dp_other" rev-parse HEAD)
+git -C "$dp_other" update-index --add --cacheinfo "160000,$dp_link,vendor/x"
+git -C "$dp_other" commit --quiet -m "add a gitlink"
+git -C "$dp_other" push --quiet origin main
+mkdir -p "$dp_repo/vendor/x" "$dp_repo/.git/info"
+printf 'vendor/\n' >>"$dp_repo/.git/info/exclude"
+printf 'local\n' >"$dp_repo/vendor/x/file"
+dry_vs_real "a gitlink over an ignored directory does not refuse" 0 "$dp_repo"
+
+# A sparse checkout makes Git overwrite an ignored file inside the patterns
+# instead of refusing, so cleanup checks first and both runs refuse.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+_commit_file "$dp_repo" sub2/keep.txt k "add sub2"
+git -C "$dp_repo" push --quiet origin main
+git -C "$dp_other" pull --quiet --ff-only origin main
+_commit_file "$dp_other" .env remote "track .env"
+git -C "$dp_other" push --quiet origin main
+git -C "$dp_repo" sparse-checkout set --cone sub2 >/dev/null 2>&1
+mkdir -p "$dp_repo/.git/info"
+printf '.env\n' >>"$dp_repo/.git/info/exclude"
+printf 'local\n' >"$dp_repo/.env"
+git -C "$dp_repo" switch --quiet -c dp-feat
+dry_vs_real "a sparse checkout with an ignored file at an added path refuses" 2 "$dp_repo"
+_assert_eq "the sparse checkout's ignored file survives" local "$(cat "$dp_repo/.env")"
+
+# A sparse base worktree: Git would overwrite its ignored file, so cleanup
+# leaves the base not updated and the file intact.
+IFS=$'\t' read -r dp_repo dp_other < <(dp_new)
+git -C "$dp_repo" switch --quiet -c dp-feat
+dp_wt=$(_tmpdir)
+rm -rf "$dp_wt"
+git -C "$dp_repo" worktree add --quiet "$dp_wt" main
+git -C "$dp_wt" sparse-checkout set --cone sub >/dev/null 2>&1
+_commit_file "$dp_other" .env remote "track .env"
+git -C "$dp_other" push --quiet origin main
+mkdir -p "$dp_repo/.git/info"
+printf '.env\n' >>"$dp_repo/.git/info/exclude"
+printf 'local\n' >"$dp_wt/.env"
+dp_out=$(git -C "$dp_repo" cleanup-repo 2>&1)
+_assert_contains "a sparse base worktree is left not updated" "main not updated" "$dp_out"
+_assert_eq "the sparse base worktree's ignored file survives" local "$(cat "$dp_wt/.env")"
+
+# A sparse checkout with an ignored a/.env inside its patterns, behind a
+# remote that starts tracking a/.env. Prints the checkout.
+sparse_env_repo() {
+  local repo other
+
+  IFS=$'\t' read -r repo other < <(dp_new)
+  _commit_file "$repo" a/keep.txt k "add a"
+  _commit_file "$repo" b/keep.txt k "add b"
+  git -C "$repo" push --quiet origin main
+  git -C "$other" pull --quiet --ff-only origin main
+  _commit_file "$other" a/.env remote "track a/.env"
+  git -C "$other" push --quiet origin main
+  git -C "$repo" sparse-checkout set --cone a >/dev/null 2>&1
+  printf '.env\n' >>"$repo/.git/info/exclude"
+  printf 'local\n' >"$repo/a/.env"
+  git -C "$repo" switch --quiet -c sp-feat
+  printf '%s\n' "$repo"
+}
+
+# `git --literal-pathspecs` exports GIT_LITERAL_PATHSPECS=1, which would turn
+# the predictor's :(top,literal) pathspecs into literal names that match
+# nothing; the tools clear it, so the sparse checkout still refuses.
+for lp_mode in --dry-run ""; do
+  lp_repo=$(sparse_env_repo)
+  lp_rc=0
+  lp_out=$(git --literal-pathspecs -C "$lp_repo" cleanup-repo ${lp_mode:+"$lp_mode"} 2>&1) ||
+    lp_rc=$?
+  _assert_eq "literal pathspecs do not blind the sparse predictor (${lp_mode:-real})" 2 "$lp_rc"
+  _assert_contains "the literal-pathspec refusal names the file in the way (${lp_mode:-real})" \
+    "an untracked or ignored file is in the way" "$lp_out"
+  _assert_eq "literal pathspecs leave the sparse ignored file intact (${lp_mode:-real})" \
+    local "$(cat "$lp_repo/a/.env")"
+done
+
+# In a sparse checkout nothing but the prediction stops Git from overwriting,
+# so a prediction that cannot be made counts as a block there.
+fd_repo=$(sparse_env_repo)
+fd_bin=$(_tmpdir)
+cat >"$fd_bin/git" <<'EOF_GIT'
+#!/usr/bin/env bash
+if [[ "${1:-}" == diff-tree && " $* " == *" --diff-filter=A "* ]]; then
+  exit 128
+fi
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF_GIT
+chmod +x "$fd_bin/git"
+fd_rc=0
+# shellcheck disable=SC2031 # PATH is only prefixed for this command
+fd_out=$(cd "$fd_repo" && env PATH="$fd_bin:$PATH" "$ROOT/bin/git-cleanup-repo" 2>&1) ||
+  fd_rc=$?
+_assert_eq "a failed prediction in a sparse checkout refuses" 2 "$fd_rc"
+_assert_contains "a failed prediction in a sparse checkout says why" \
+  "an untracked or ignored file is in the way" "$fd_out"
+_assert_eq "a failed prediction leaves the sparse ignored file intact" \
+  local "$(cat "$fd_repo/a/.env")"
+# The same when the untracked-file lookup itself fails.
+fl_repo=$(sparse_env_repo)
+fl_bin=$(_tmpdir)
+cat >"$fl_bin/git" <<'EOF_GIT'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -C && "${3:-}" == ls-files && " $* " == *" -o "* ]]; then
+  exit 128
+fi
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF_GIT
+chmod +x "$fl_bin/git"
+fl_rc=0
+# shellcheck disable=SC2031 # PATH is only prefixed for this command
+fl_out=$(cd "$fl_repo" && env PATH="$fl_bin:$PATH" "$ROOT/bin/git-cleanup-repo" 2>&1) ||
+  fl_rc=$?
+_assert_eq "a failed untracked-file lookup in a sparse checkout refuses" 2 "$fl_rc"
+_assert_contains "a failed untracked-file lookup in a sparse checkout says why" \
+  "an untracked or ignored file is in the way" "$fl_out"
+_assert_eq "a failed untracked-file lookup leaves the sparse ignored file intact" \
+  local "$(cat "$fl_repo/a/.env")"
+# Outside a sparse checkout Git itself still refuses, so a failed prediction
+# leaves the decision to it and a dry run goes ahead.
+fd_dense_repo=$(_clone_remote)
+git -C "$fd_dense_repo" switch --quiet -c fd-feat
+fd_rc=0
+# shellcheck disable=SC2031 # PATH is only prefixed for this command
+fd_out=$(cd "$fd_dense_repo" && env PATH="$fd_bin:$PATH" "$ROOT/bin/git-cleanup-repo" \
+  --dry-run 2>&1) || fd_rc=$?
+_assert_eq "a failed prediction outside a sparse checkout leaves it to Git" 0 "$fd_rc"
+
+# The predictor batches its untracked-file lookups: 600 occupied paths that
+# are all tracked predict success, and one untracked file past the first batch
+# still blocks.
+bp_out=$(
+  bp_repo=$(_tmpdir)
+  _git_init "$bp_repo"
+  git -C "$bp_repo" commit -q --allow-empty -m seed
+  from=$(git -C "$bp_repo" rev-parse HEAD)
+  for i in $(seq 1 600); do printf '%s\n' "$i" >"$bp_repo/f$i"; done
+  git -C "$bp_repo" add .
+  git -C "$bp_repo" commit -q -m many
+  to=$(git -C "$bp_repo" rev-parse HEAD)
+  cd "$bp_repo" || exit 1
+  # shellcheck source=../../lib/git-tools-base.sh
+  . "$ROOT/lib/git-tools-base.sh"
+  # shellcheck source=../../lib/git-tools-cleanup.sh
+  . "$ROOT/lib/git-tools-cleanup.sh"
+  gt_checkout_would_succeed "" "$from" "$to" && printf 'clear\n' || printf 'blocked\n'
+  printf 'x\n' >"$bp_repo/zz-late"
+  git -C "$bp_repo" rm -q --cached f600
+  git -C "$bp_repo" commit -q -m drop
+  late_from=$(git -C "$bp_repo" rev-parse HEAD)
+  printf '600\n' >"$bp_repo/f600"
+  gt_checkout_would_succeed "" "$late_from" "$to" && printf 'clear\n' || printf 'blocked\n'
+)
+_assert_eq "tracked occupied paths in many batches predict success; a late untracked one blocks" \
+  "$(printf 'clear\nblocked')" "$bp_out"
+
+# A tag sharing a branch's name must not hide the branch's keep reason from
+# its selected worktree.
+tc_repo=$(_clone_remote)
+tc_wt=$(_tmpdir)
+rm -rf "$tc_wt"
+git -C "$tc_repo" worktree add --quiet "$tc_wt" -b tc-feat
+git -C "$tc_repo" tag tc-feat
+tc_out=$(git -C "$tc_repo" cleanup-repo --no-update-base --min-age 1 --worktree "$tc_wt" \
+  --porcelain 2>/dev/null)
+_assert_contains "a branch named like a tag keeps its worktree as too-new" \
+  $'keep-worktree\t'"$tc_wt"$'\ttoo-new' "$tc_out"
+
+# A local branch literally named origin/main does not hide origin/HEAD.
+amb_out=$(
+  amb_repo=$(_clone_remote)
+  git -C "$amb_repo" push --quiet origin main:develop
+  git -C "$amb_repo" fetch --quiet origin
+  git -C "$amb_repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/develop
+  git -C "$amb_repo" branch --quiet origin/develop main
+  cd "$amb_repo" || exit 1
+  # shellcheck source=../../lib/git-tools-base.sh
+  . "$ROOT/lib/git-tools-base.sh"
+  gt_default_branch origin
+)
+_assert_eq "origin/HEAD resolves despite an ambiguous local branch" develop "$amb_out"
+
+# The interface version is pinned, so an unintended change fails here.
+_assert_eq "--interface-version is 2" 2 "$(git-cleanup-repo --interface-version)"
+
+if command -v jq >/dev/null 2>&1; then
+  # A plain --worktree selection whose pull request lookup failed carries
+  # pr-unknown, like its branch.
+  pu_repo=$(_github_clone)
+  git -C "$pu_repo" switch --quiet -c pu-feat
+  _commit_file "$pu_repo" pu.txt pu "pu work"
+  git -C "$pu_repo" switch --quiet main
+  pu_dir="$(_tmpdir)/pu"
+  git -C "$pu_repo" worktree add --quiet "$pu_dir" pu-feat
+  # shellcheck disable=SC2031 # PATH is only prefixed for this command
+  pu_out=$(env PATH="$gh_bin:$PATH" FAKE_GH_DIR="$gh_dir" FAKE_GH_FAIL=1 \
+    git -C "$pu_repo" cleanup-repo --porcelain --no-update-base --worktree "$pu_dir" 2>&1)
+  _assert_contains "a selected worktree carries its branch's pr-unknown" \
+    $'keep-worktree\t'"$pu_dir"$'\tpr-unknown\tpu-feat' "$pu_out"
+
+  # A user-less scp remote (an SSH Host alias) gets pull request evidence
+  # when it resolves to github.com, and none for a host gh is not logged in
+  # to, which reads as no evidence rather than pr-unknown.
+  ua_bin=$(_tmpdir)
+  cat >"$ua_bin/ssh" <<'EOF_SSH'
+#!/usr/bin/env bash
+case "${1:-} ${2:-} ${3:-}" in
+  "-G -- acme-alias") printf 'hostname github.com\n' ;;
+  "-G -- nas-alias") printf 'hostname nas.test\n' ;;
+  "-G -- ghe-alias") printf 'hostname ghe.test\n' ;;
+  *) exit 1 ;;
+esac
+EOF_SSH
+  chmod +x "$ua_bin/ssh"
+  for ua_alias in acme-alias nas-alias ghe-alias; do
+    ua_repo=$(_clone_remote)
+    ua_remote=$(git -C "$ua_repo" remote get-url origin)
+    git -C "$ua_repo" config "url.$ua_remote.insteadOf" "$ua_alias:acme/widgets.git"
+    git -C "$ua_repo" remote set-url origin "$ua_alias:acme/widgets.git"
+    git -C "$ua_repo" switch --quiet -c ua-feat
+    _commit_file "$ua_repo" ua.txt ua "ua work"
+    git -C "$ua_repo" switch --quiet main
+    : >"$gh_dir/calls"
+    # shellcheck disable=SC2031 # PATH is only prefixed for this command
+    ua_out=$(env PATH="$ua_bin:$gh_bin:$PATH" FAKE_GH_DIR="$gh_dir" \
+      git -C "$ua_repo" cleanup-repo --porcelain --no-update-base 2>&1)
+    case "$ua_alias" in
+      acme-alias)
+        _assert_contains "a user-less alias to github.com gets pull request lookups" \
+          "repos/acme/widgets" "$(cat "$gh_dir/calls")"
+        ;;
+      ghe-alias)
+        _assert_contains "a host gh has a credential for gets pull request lookups" \
+          "repos/acme/widgets" "$(cat "$gh_dir/calls")"
+        ;;
+      nas-alias)
+        _assert_not_contains "a host gh is not logged in to gets no pull request lookups" \
+          "repos/acme/widgets" "$(cat "$gh_dir/calls")"
+        _assert_contains "no evidence reads as merge-unproven, not pr-unknown" \
+          $'keep-branch\tua-feat\tmerge-unproven' "$ua_out"
+        ;;
+    esac
+  done
+fi
+
+# Git's auto maintenance never runs from git-tools: since Git 2.54 it prunes
+# the registration of a worktree moved without repair. Every Git call the
+# tools make, including one crossing into another worktree, reads it disabled
+# whatever the repository or the caller's command-scope configuration says.
+nm_repo=$(_clone_remote)
+git -C "$nm_repo" config maintenance.auto true
+git -C "$nm_repo" config gc.auto 5
+nm_config=$(cd "$nm_repo" &&
+  GIT_CONFIG_PARAMETERS="'maintenance.auto=true' 'gc.auto=9'" \
+    ROOT="$ROOT" REPO="$nm_repo" bash -c '
+      . "$ROOT/lib/git-tools-base.sh" || exit 1
+      git config --get maintenance.auto
+      git config --get gc.auto
+      gt_git_without_local_env -C "$REPO" config --get maintenance.auto
+      gt_git_without_local_env -C "$REPO" config --get gc.auto
+      # A git-tools command started by another appends nothing more.
+      before=$GIT_CONFIG_PARAMETERS
+      . "$ROOT/lib/git-tools-git.sh" || exit 1
+      [[ "$GIT_CONFIG_PARAMETERS" == "$before" ]] && echo once
+    ' 2>&1)
+_assert_eq "git-tools Git calls never start auto maintenance" \
+  "$(printf 'false\n0\nfalse\n0\nonce')" "$nm_config"
+
+# A base fast-forward with maintenance enabled (in the foreground, so a
+# prune lands before cleanup returns) keeps a moved worktree's registration
+# and its branch. Git 2.36 through 2.53 never prunes here, so passes either
+# way; before 2.36 cleanup cannot list worktrees and fails this case for
+# that reason.
+nm_repo=$(_merged_feature_repo)
+nm_parent=$(_tmpdir)
+git -C "$nm_repo" config maintenance.auto true
+git -C "$nm_repo" config maintenance.autoDetach false
+git -C "$nm_repo" config gc.autoDetach false
+git -C "$nm_repo" worktree add --quiet "$nm_parent/before" feat
+mv -- "$nm_parent/before" "$nm_parent/after"
+touch -t 202001010000 "$nm_repo/.git/worktrees/before/index"
+nm_out=$(git -C "$nm_repo" cleanup-repo --porcelain 2>&1)
+_assert_eq "cleanup fast-forwards the base" \
+  "$(git -C "$nm_repo" rev-parse refs/remotes/origin/main)" \
+  "$(git -C "$nm_repo" rev-parse refs/heads/main)"
+if [[ -d "$nm_repo/.git/worktrees/before" ]]; then
+  _pass "a base fast-forward keeps a moved worktree's registration"
+else
+  _fail "a base fast-forward keeps a moved worktree's registration"
+fi
+_assert_contains "the moved worktree's branch is kept" \
+  $'keep-branch\tfeat\tchecked-out' "$nm_out"
+_assert_contains "and still exists" feat "$(_branches "$nm_repo")"
+
+# Error handling around the git wrapper must survive Bash 3.2, which exits
+# under `set -e` when a failing `command`-prefixed call sits in `||` or `if`.
+# Runs under this shell, plus a Bash 3 when one exists (macOS /bin/bash, or
+# GIT_TOOLS_TEST_BASH3 pointing at a build).
+# shellcheck disable=SC2016 # expanded by the inner shell
+_errexit_probe='set -e; . "$1/lib/git-tools-git.sh"
+  git -C /nonexistent rev-parse >/dev/null 2>&1 || echo handled-or
+  if git -C /nonexistent rev-parse >/dev/null 2>&1; then :; else echo handled-if; fi'
+_assert_eq "a failing git call is handled under set -e" \
+  "$(printf 'handled-or\nhandled-if')" "$(bash -c "$_errexit_probe" _ "$ROOT" 2>&1)"
+_bash3=${GIT_TOOLS_TEST_BASH3:-}
+if [[ -z "$_bash3" && -x /bin/bash ]] &&
+  [[ "$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"')" == 3 ]]; then
+  _bash3=/bin/bash
+fi
+if [[ -n "$_bash3" ]]; then
+  _assert_eq "a failing git call is handled under set -e in Bash 3" \
+    "$(printf 'handled-or\nhandled-if')" "$("$_bash3" -c "$_errexit_probe" _ "$ROOT" 2>&1)"
+else
+  _pass "a failing git call is handled under set -e in Bash 3 (skipped: no Bash 3)"
+fi
+
+# Bash before 5.0 matches bracket ranges by locale collation, where [a-z] also
+# matches uppercase `ls-files -v` tags such as H (an ordinary entry). Turning
+# globasciiranges off reproduces that on a newer Bash when such a locale exists.
+_collating_locale=""
+for _candidate in en_US.UTF-8 en_US.utf8 en_US de_DE.UTF-8; do
+  if LC_ALL=$_candidate bash -c \
+    'shopt -u globasciiranges 2>/dev/null; [[ B == [a-z] ]]' 2>/dev/null; then
+    _collating_locale=$_candidate
+    break
+  fi
+done
+range_repo=$(_merged_feature_repo)
+if [[ -n "$_collating_locale" ]]; then
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  range_state=$(LC_ALL=$_collating_locale bash -c '
+    shopt -u globasciiranges 2>/dev/null
+    . "$1/lib/git-tools-base.sh" || exit 1
+    . "$1/lib/git-tools-cleanup.sh" || exit 1
+    gt_worktree_content_state "$2"' _ "$ROOT" "$range_repo" 2>&1)
+  _assert_eq "ordinary index entries are not hidden content under collating ranges" \
+    clean "$range_state"
+else
+  _pass "ordinary index entries are not hidden content under collating ranges (skipped: no collating locale)"
+fi
+
+gt_test_part_finish "$_failures"

@@ -1,0 +1,712 @@
+#!/usr/bin/env bash
+# Commits only a worktree's HEAD reflog or private refs hold.
+# shellcheck disable=SC2154 # common.sh sets the shared variables.
+
+set -uo pipefail
+
+# shellcheck source=test/git-cleanup-repo/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
+
+# A worktree's HEAD reflog and per-worktree refs go with it, so a commit only
+# they hold keeps the worktree (and its merged branch). Prints a clone with a
+# merged branch $1 checked out in a linked worktree $2.
+_merged_worktree_repo() {
+  local repo
+
+  repo=$(_clone_remote) || return 1
+  git -C "$repo" branch "$1"
+  git -C "$repo" worktree add --quiet "$2" "$1"
+  printf '%s\n' "$repo"
+}
+uc_parent=$(_tmpdir)
+# Work committed on a detached HEAD and left behind by switching back.
+uc_repo=$(_merged_worktree_repo uc-detached "$uc_parent/detached")
+git -C "$uc_parent/detached" switch --quiet --detach
+_commit_file "$uc_parent/detached" lost.txt lost "detached work"
+uc_oid=$(git -C "$uc_parent/detached" rev-parse HEAD)
+git -C "$uc_parent/detached" switch --quiet uc-detached
+for uc_mode in --dry-run ""; do
+  uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees \
+    ${uc_mode:+"$uc_mode"} 2>/dev/null)
+  _assert_contains "a commit only the HEAD reflog holds keeps the worktree (${uc_mode:-real})" \
+    $'keep-branch\tuc-detached\tunique-commits\t'"$uc_oid" "$uc_out"
+done
+_assert_eq "the reflog-only commit stays reachable through the worktree" commit \
+  "$(git -C "$uc_parent/detached" cat-file -t "$uc_oid")"
+_assert_contains "its merged branch stays with it" uc-detached "$(_branches "$uc_repo")"
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --worktree "$uc_parent/detached" 2>/dev/null)
+_assert_contains "a selected worktree carries unique-commits" \
+  $'keep-worktree\t'"$uc_parent/detached"$'\tunique-commits\t'"$uc_oid" "$uc_out"
+# A per-worktree ref holding a commit nothing else reaches.
+uc_repo=$(_merged_worktree_repo uc-ref "$uc_parent/ref")
+uc_oid=$(git -C "$uc_parent/ref" commit-tree -m parked \
+  "$(git -C "$uc_parent/ref" rev-parse 'HEAD^{tree}')")
+git -C "$uc_parent/ref" update-ref refs/worktree/keep "$uc_oid"
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a commit only a refs/worktree ref holds keeps the worktree" \
+  $'keep-branch\tuc-ref\tunique-commits\t'"$uc_oid" "$uc_out"
+# A parked ref is deliberate: it protects its commit even when the commit is
+# also a reset-away entry in the branch's own reflog.
+uc_repo=$(_merged_worktree_repo uc-parked "$uc_parent/parked")
+_commit_file "$uc_parent/parked" parked.txt parked "parked work"
+uc_oid=$(git -C "$uc_parent/parked" rev-parse HEAD)
+git -C "$uc_parent/parked" update-ref refs/worktree/keep "$uc_oid"
+git -C "$uc_parent/parked" reset --quiet --hard HEAD~1
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a parked ref keeps the worktree even for a branch-reflog commit" \
+  $'keep-branch\tuc-parked\tunique-commits\t'"$uc_oid" "$uc_out"
+# An amended or reset-away commit is in the branch's own reflog too, which
+# deleting the branch drops anyway, so it does not hold the worktree.
+uc_repo=$(_merged_worktree_repo uc-reset "$uc_parent/reset")
+_commit_file "$uc_parent/reset" scratch.txt scratch "scratch work"
+git -C "$uc_parent/reset" reset --quiet --hard HEAD~1
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a reset-away commit in the branch reflog does not keep the worktree" \
+  $'remove-worktree\t'"$uc_parent/reset"$'\tmerged\tuc-reset' "$uc_out"
+# log.showSignature adds verification lines (here `No signature`, for SSH
+# signatures without allowed signers) to log output; the reflog walk must not
+# read them as commits, nor the age check as a date.
+if command -v ssh-keygen >/dev/null 2>&1; then
+  sig_parent=$(_tmpdir)
+  sig_repo=$(_clone_remote)
+  ssh-keygen -q -t ed25519 -N '' -f "$sig_parent/key" >/dev/null
+  git -C "$sig_repo" config log.showSignature true
+  git -C "$sig_repo" config gpg.format ssh
+  git -C "$sig_repo" config user.signingkey "$sig_parent/key.pub"
+  git -C "$sig_repo" config commit.gpgsign true
+  git -C "$sig_repo" worktree add --quiet -b sig-feat "$sig_parent/wt"
+  _commit_file "$sig_parent/wt" sig.txt sig "signed work"
+  GIT_COMMITTER_DATE="@$(($(date +%s) - 200 * 86400)) +0000" \
+    git -C "$sig_parent/wt" commit --quiet --allow-empty -m "old signed work"
+  git -C "$sig_parent/wt" push --quiet origin sig-feat:main
+  git -C "$sig_repo" branch --quiet sig-old origin/main
+  git -C "$sig_repo" reflog expire --expire=all refs/heads/sig-old
+  sig_out=$(git -C "$sig_repo" cleanup-repo --porcelain --min-age 30 2>/dev/null)
+  _assert_contains "signature lines do not hide an expired reflog's commit date" \
+    $'delete-branch\tsig-old\tmerged\t' "$sig_out"
+  sig_out=$(git -C "$sig_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+  _assert_contains "signature lines do not make a worktree uninspectable" \
+    $'remove-worktree\t'"$sig_parent/wt"$'\tmerged\tsig-feat' "$sig_out"
+else
+  printf 'skip - signature output cases need ssh-keygen\n'
+fi
+# Commits a rebase picked and then replaced (an autosquash fixup) are only in
+# the HEAD reflog, but the rebase's result supersedes them.
+uc_repo=$(_merged_worktree_repo uc-rebase "$uc_parent/rebase")
+_commit_file "$uc_parent/rebase" feature.txt one "add feature"
+_commit_file "$uc_parent/rebase" feature.txt two "fixup! add feature"
+_commit_file "$uc_repo" other.txt other "unrelated mainline work"
+GIT_SEQUENCE_EDITOR=true git -C "$uc_parent/rebase" rebase --quiet -i --autosquash main \
+  >/dev/null 2>&1
+git -C "$uc_repo" merge --quiet --ff-only uc-rebase
+git -C "$uc_repo" push --quiet origin main
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "commits a rebase replaced do not keep the worktree" \
+  $'remove-worktree\t'"$uc_parent/rebase"$'\tmerged\tuc-rebase' "$uc_out"
+# A commit a rebase made and then discarded with a reset (here a cherry-pick
+# an `exec` line ran, reset away by the next line) is held only by HEAD's
+# reflog: a reset discards rather than replaces, so it keeps the worktree.
+uc_repo=$(_merged_worktree_repo uc-exec "$uc_parent/exec")
+git -C "$uc_repo" switch --quiet -c uc-exec-side
+_commit_file "$uc_repo" side.txt side "side work"
+uc_side=$(git -C "$uc_repo" rev-parse HEAD)
+git -C "$uc_repo" switch --quiet main
+_commit_file "$uc_parent/exec" exec.txt exec "exec work"
+_commit_file "$uc_repo" other2.txt other "more mainline work"
+GIT_SEQUENCE_EDITOR="printf 'exec git cherry-pick $uc_side\nexec git reset --quiet --hard HEAD~1\n' >>" \
+  git -C "$uc_parent/exec" rebase --quiet -i main >/dev/null 2>&1
+git -C "$uc_repo" branch --quiet -D uc-exec-side
+git -C "$uc_repo" merge --quiet --ff-only uc-exec
+git -C "$uc_repo" push --quiet origin main
+_assert_contains "the exec fixture recorded a cherry-pick inside the rebase" "cherry-pick" \
+  "$(git -C "$uc_parent/exec" log -g --format=%gs HEAD)"
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a cherry-pick a rebase ran and reset away keeps the worktree" \
+  $'keep-branch\tuc-exec\tunique-commits\t' "$uc_out"
+# The same cherry-pick made on a detached HEAD and abandoned is real work.
+uc_repo=$(_merged_worktree_repo uc-pick "$uc_parent/pick")
+git -C "$uc_repo" switch --quiet -c uc-pick-side
+_commit_file "$uc_repo" side.txt side "side work"
+uc_side=$(git -C "$uc_repo" rev-parse HEAD)
+git -C "$uc_repo" switch --quiet main
+git -C "$uc_repo" branch --quiet -D uc-pick-side
+git -C "$uc_parent/pick" switch --quiet --detach
+git -C "$uc_parent/pick" cherry-pick "$uc_side" >/dev/null
+uc_oid=$(git -C "$uc_parent/pick" rev-parse HEAD)
+git -C "$uc_parent/pick" switch --quiet uc-pick
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a cherry-pick abandoned on a detached HEAD keeps the worktree" \
+  $'keep-branch\tuc-pick\tunique-commits\t'"$uc_oid" "$uc_out"
+# A rebase of a detached HEAD writes no finish entry, and its result (here a
+# hand-resolved conflict) is in no branch's reflog: it is detached work.
+uc_repo=$(_merged_worktree_repo uc-drebase "$uc_parent/drebase")
+git -C "$uc_repo" switch --quiet -c uc-drebase-side
+_commit_file "$uc_repo" README.md side "side edit"
+git -C "$uc_repo" switch --quiet main
+_commit_file "$uc_repo" README.md main "main edit"
+git -C "$uc_parent/drebase" switch --quiet --detach uc-drebase-side
+if ! git -C "$uc_parent/drebase" rebase --quiet main >/dev/null 2>&1; then
+  printf 'resolved\n' >"$uc_parent/drebase/README.md"
+  git -C "$uc_parent/drebase" add README.md
+  GIT_EDITOR=true git -C "$uc_parent/drebase" rebase --continue >/dev/null 2>&1
+fi
+uc_oid=$(git -C "$uc_parent/drebase" rev-parse HEAD)
+git -C "$uc_parent/drebase" switch --quiet uc-drebase
+_assert_eq "the detached rebase fixture resolved its conflict" resolved \
+  "$(git -C "$uc_repo" show "$uc_oid:README.md")"
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a detached rebase's result keeps the worktree" \
+  $'keep-branch\tuc-drebase\tunique-commits\t'"$uc_oid" "$uc_out"
+# A detached merge of a branch named like a rebase is a merge.
+uc_repo=$(_merged_worktree_repo uc-dmerge "$uc_parent/dmerge")
+git -C "$uc_repo" switch --quiet -c rebase-fix
+_commit_file "$uc_repo" fix.txt fix "fix work"
+git -C "$uc_repo" switch --quiet main
+git -C "$uc_parent/dmerge" switch --quiet --detach
+git -C "$uc_parent/dmerge" merge --quiet --no-ff rebase-fix -m "merge the fix"
+uc_oid=$(git -C "$uc_parent/dmerge" rev-parse HEAD)
+git -C "$uc_parent/dmerge" switch --quiet uc-dmerge
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a detached merge of a rebase-named branch keeps the worktree" \
+  $'keep-branch\tuc-dmerge\tunique-commits\t'"$uc_oid" "$uc_out"
+# An earlier branch this worktree had, squash-merged and deleted before this
+# run, is proven in the base, so its commits do not pin the worktree.
+uc_repo=$(_merged_worktree_repo uc-later "$uc_parent/later")
+git -C "$uc_parent/later" switch --quiet -c uc-gone-earlier
+_commit_file "$uc_parent/later" gone.txt gone "earlier squashed work"
+_commit_file "$uc_repo" gone.txt gone "land earlier squashed work"
+git -C "$uc_repo" push --quiet origin main
+git -C "$uc_parent/later" switch --quiet -C uc-later main
+git -C "$uc_repo" branch --quiet -D uc-gone-earlier
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a squash-merged earlier branch does not pin a reused worktree" \
+  $'remove-worktree\t'"$uc_parent/later"$'\tmerged\tuc-later' "$uc_out"
+# The same with a two-commit earlier branch landed as one squash: the proof
+# of its tip also covers the commit it was built on.
+uc_repo=$(_merged_worktree_repo uc-later2 "$uc_parent/later2")
+git -C "$uc_parent/later2" switch --quiet -c uc-gone-earlier2
+_commit_file "$uc_parent/later2" gone1.txt one "earlier squashed work one"
+_commit_file "$uc_parent/later2" gone2.txt two "earlier squashed work two"
+printf 'one\n' >"$uc_repo/gone1.txt"
+git -C "$uc_repo" add gone1.txt
+_commit_file "$uc_repo" gone2.txt two "land earlier squashed work"
+git -C "$uc_repo" push --quiet origin main
+git -C "$uc_parent/later2" switch --quiet -C uc-later2 main
+git -C "$uc_repo" branch --quiet -D uc-gone-earlier2
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a two-commit squash-merged earlier branch does not pin a reused worktree" \
+  $'remove-worktree\t'"$uc_parent/later2"$'\tmerged\tuc-later2' "$uc_out"
+# Stacked multi-commit branches in one worktree: uc-stk-a (two commits)
+# squash-landed and deleted, then uc-stk-b on top of it (two more)
+# squash-landed too.
+uc_repo=$(_merged_worktree_repo uc-stk-b "$uc_parent/stk")
+git -C "$uc_parent/stk" switch --quiet -c uc-stk-a
+_commit_file "$uc_parent/stk" stk-a1.txt a1 "stack a one"
+_commit_file "$uc_parent/stk" stk-a2.txt a2 "stack a two"
+git -C "$uc_parent/stk" switch --quiet -C uc-stk-b
+_commit_file "$uc_parent/stk" stk-b1.txt b1 "stack b one"
+_commit_file "$uc_parent/stk" stk-b2.txt b2 "stack b two"
+printf 'a1\n' >"$uc_repo/stk-a1.txt"
+git -C "$uc_repo" add stk-a1.txt
+_commit_file "$uc_repo" stk-a2.txt a2 "land stack a"
+printf 'b1\n' >"$uc_repo/stk-b1.txt"
+git -C "$uc_repo" add stk-b1.txt
+_commit_file "$uc_repo" stk-b2.txt b2 "land stack b"
+git -C "$uc_repo" push --quiet origin main
+git -C "$uc_repo" branch --quiet -D uc-stk-a
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "stacked multi-commit squash landings do not pin the worktree" \
+  $'remove-worktree\t'"$uc_parent/stk"$'\ttree-landed\tuc-stk-b' "$uc_out"
+# An aborted rebase's clean copies (here two picks before a conflict on the
+# third commit) leave the originals on the branch, so they do not pin a
+# worktree retired on request; a conflict the user resolved and continued
+# before a later abort is new work and does.
+uc_repo=$(_merged_worktree_repo uc-ab3 "$uc_parent/ab3")
+_commit_file "$uc_parent/ab3" ab3-1.txt one "abort one"
+_commit_file "$uc_parent/ab3" ab3-2.txt two "abort two"
+_commit_file "$uc_parent/ab3" ab3-x.txt branch "abort three"
+_commit_file "$uc_repo" ab3-x.txt main "conflicting mainline work"
+git -C "$uc_parent/ab3" rebase --quiet main >/dev/null 2>&1 ||
+  git -C "$uc_parent/ab3" rebase --abort
+_assert_contains "the abort fixture copied commits before aborting" "rebase (pick)" \
+  "$(git -C "$uc_parent/ab3" log -g --format=%gs HEAD)"
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --retire-worktree "$uc_parent/ab3" 2>/dev/null)
+_assert_contains "an aborted rebase's clean copies do not pin the worktree" \
+  $'remove-worktree\t'"$uc_parent/ab3"$'\trequested\tuc-ab3' "$uc_out"
+uc_repo=$(_merged_worktree_repo uc-abc "$uc_parent/abc")
+_commit_file "$uc_parent/abc" abc-x.txt branch "resolved later"
+_commit_file "$uc_parent/abc" abc-y.txt branch "conflicts last"
+_commit_file "$uc_repo" abc-x.txt main "mainline x"
+_commit_file "$uc_repo" abc-y.txt main "mainline y"
+if ! git -C "$uc_parent/abc" rebase --quiet main >/dev/null 2>&1; then
+  printf 'resolved\n' >"$uc_parent/abc/abc-x.txt"
+  git -C "$uc_parent/abc" add abc-x.txt
+  GIT_EDITOR=true git -C "$uc_parent/abc" rebase --continue >/dev/null 2>&1 || true
+fi
+uc_oid=$(git -C "$uc_parent/abc" log -g --format='%H %gs' HEAD |
+  awk '/rebase \(continue\)/ { print $1; exit }')
+git -C "$uc_parent/abc" rebase --abort
+_assert_contains "the continue fixture resolved a conflict before aborting" "resolved" \
+  "$(git -C "$uc_repo" show "$uc_oid:abc-x.txt" 2>/dev/null)"
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --retire-worktree "$uc_parent/abc" 2>/dev/null)
+_assert_contains "a resolved conflict before an abort keeps the worktree" \
+  $'keep-worktree\t'"$uc_parent/abc"$'\tunique-commits\t'"$uc_oid" "$uc_out"
+# A clean copy an aborted rebase made excuses only itself, never what HEAD
+# held before it: work committed or amended by hand at an `edit` stop, then
+# followed by another pick before the abort, keeps the worktree.
+uc_edit_todo=$(_tmpdir)/edit-todo
+cat >"$uc_edit_todo" <<'EOF_TODO'
+#!/usr/bin/env bash
+awk 'NR == 1 { sub(/^pick/, "edit") } { print } NR > 1 && /^pick/ { print "break" }' \
+  "$1" >"$1.new" && mv "$1.new" "$1"
+EOF_TODO
+chmod +x "$uc_edit_todo"
+for uc_stop in manual amended; do
+  uc_repo=$(_merged_worktree_repo "uc-edit-$uc_stop" "$uc_parent/edit-$uc_stop")
+  git -C "$uc_repo" switch --quiet -c "uc-edit-$uc_stop-side"
+  _commit_file "$uc_repo" "edit-$uc_stop-a.txt" a "side a"
+  _commit_file "$uc_repo" "edit-$uc_stop-b.txt" b "side b"
+  git -C "$uc_repo" switch --quiet main
+  _commit_file "$uc_repo" "edit-$uc_stop-main.txt" main "mainline moves on"
+  git -C "$uc_parent/edit-$uc_stop" switch --quiet "uc-edit-$uc_stop-side"
+  GIT_SEQUENCE_EDITOR="$uc_edit_todo" git -C "$uc_parent/edit-$uc_stop" rebase \
+    --quiet -i --force-rebase main >/dev/null 2>&1
+  if [[ "$uc_stop" == manual ]]; then
+    _commit_file "$uc_parent/edit-$uc_stop" edit-manual.txt manual "work at the edit stop"
+  else
+    printf 'amended\n' >"$uc_parent/edit-$uc_stop/edit-$uc_stop-a.txt"
+    git -C "$uc_parent/edit-$uc_stop" commit --quiet -a --amend -m "side a, amended"
+  fi
+  uc_oid=$(git -C "$uc_parent/edit-$uc_stop" rev-parse HEAD)
+  GIT_EDITOR=true git -C "$uc_parent/edit-$uc_stop" rebase --continue >/dev/null 2>&1
+  _assert_contains "the $uc_stop edit fixture picked again before the abort" \
+    "rebase (pick)" "$(git -C "$uc_parent/edit-$uc_stop" log -g -n 1 --format=%gs HEAD)"
+  git -C "$uc_parent/edit-$uc_stop" rebase --abort
+  git -C "$uc_parent/edit-$uc_stop" switch --quiet "uc-edit-$uc_stop"
+  for uc_mode in --dry-run ""; do
+    uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees \
+      ${uc_mode:+"$uc_mode"} 2>/dev/null)
+    _assert_contains "the $uc_stop commit at an edit stop survives a later clean pick and abort (${uc_mode:-real})" \
+      $'keep-branch\tuc-edit-'"$uc_stop"$'\tunique-commits\t'"$uc_oid" "$uc_out"
+  done
+done
+# A plain `edit` stop is a clean copy too: aborting right there leaves the
+# original on the branch, so a worktree retired on request goes.
+uc_repo=$(_merged_worktree_repo uc-edit-plain "$uc_parent/edit-plain")
+_commit_file "$uc_parent/edit-plain" edit-plain.txt plain "plain work"
+_commit_file "$uc_repo" edit-plain-main.txt main "mainline moves on"
+GIT_SEQUENCE_EDITOR="$uc_edit_todo" git -C "$uc_parent/edit-plain" rebase \
+  --quiet -i main >/dev/null 2>&1
+_assert_contains "the plain edit fixture stopped at an edit" "rebase (edit)" \
+  "$(git -C "$uc_parent/edit-plain" log -g -n 1 --format=%gs HEAD)"
+git -C "$uc_parent/edit-plain" rebase --abort
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --retire-worktree \
+  "$uc_parent/edit-plain" 2>/dev/null)
+_assert_contains "an aborted plain edit copy does not pin the worktree" \
+  $'remove-worktree\t'"$uc_parent/edit-plain"$'\trequested\tuc-edit-plain' "$uc_out"
+# A rebase left with `--quit` closes no span: its newest entry is its result
+# (here a hand-resolved conflict, merged nowhere), which only HEAD's reflog
+# holds once the worktree switches back.
+uc_repo=$(_merged_worktree_repo uc-quit "$uc_parent/quit")
+git -C "$uc_repo" switch --quiet -c uc-quit-onto
+_commit_file "$uc_repo" README.md onto "conflicting base"
+git -C "$uc_repo" switch --quiet main
+_commit_file "$uc_parent/quit" README.md quit "quit work"
+git -C "$uc_parent/quit" push --quiet origin uc-quit:main
+git -C "$uc_repo" pull --quiet --ff-only origin main
+if ! GIT_SEQUENCE_EDITOR="printf 'break\n' >>" git -C "$uc_parent/quit" rebase \
+  --quiet -i --onto uc-quit-onto HEAD~1 >/dev/null 2>&1; then
+  printf 'resolved\n' >"$uc_parent/quit/README.md"
+  git -C "$uc_parent/quit" add README.md
+  GIT_EDITOR=true git -C "$uc_parent/quit" rebase --continue >/dev/null 2>&1
+fi
+uc_oid=$(git -C "$uc_parent/quit" rev-parse HEAD)
+git -C "$uc_parent/quit" rebase --quit
+git -C "$uc_parent/quit" switch --quiet uc-quit
+_assert_eq "the quit fixture's result holds the resolution" resolved \
+  "$(git -C "$uc_repo" show "$uc_oid:README.md")"
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a quit rebase's result keeps the worktree" \
+  $'keep-branch\tuc-quit\tunique-commits\t'"$uc_oid" "$uc_out"
+# `git pull` with rebasing configured records its steps as `pull -q (pick)`
+# and the like; replaced picks there are rebase intermediates too.
+uc_repo=$(_merged_worktree_repo uc-pull "$uc_parent/pull")
+git -C "$uc_parent/pull" push --quiet -u origin uc-pull
+_commit_file "$uc_parent/pull" pull.txt one "add pull work"
+_commit_file "$uc_parent/pull" pull.txt two "fixup! add pull work"
+_commit_file "$uc_repo" upstream.txt up "upstream work"
+git -C "$uc_repo" push --quiet origin main main:uc-pull
+git -C "$uc_parent/pull" config pull.rebase interactive
+git -C "$uc_parent/pull" config rebase.autoSquash true
+GIT_SEQUENCE_EDITOR=true git -C "$uc_parent/pull" pull -q >/dev/null 2>&1
+_assert_contains "the pull fixture recorded pull rebase steps" "pull -q (pick)" \
+  "$(git -C "$uc_parent/pull" log -g --format=%gs HEAD)"
+git -C "$uc_parent/pull" push --quiet origin uc-pull:main
+git -C "$uc_repo" pull --quiet --ff-only origin main
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a pull rebase's replaced picks do not keep the worktree" \
+  $'remove-worktree\t'"$uc_parent/pull"$'\tmerged\tuc-pull' "$uc_out"
+# Commits made on another branch and amended or reset away there are in that
+# branch's reflog, which deleting it drops by design: they do not pin the
+# worktree either. Stacked branches in one worktree: `uc-stack-a` amended,
+# squash-landed, and deleted, then `uc-stack-b` rebased and landed.
+uc_repo=$(_merged_worktree_repo uc-stack-b "$uc_parent/stack")
+git -C "$uc_parent/stack" switch --quiet -c uc-stack-a main
+_commit_file "$uc_parent/stack" stack-a.txt draft "stack a"
+printf 'final\n' >"$uc_parent/stack/stack-a.txt"
+git -C "$uc_parent/stack" commit --quiet -a --amend -m "stack a"
+git -C "$uc_parent/stack" switch --quiet -C uc-stack-b
+_commit_file "$uc_parent/stack" stack-b.txt b "stack b"
+_commit_file "$uc_repo" stack-a.txt final "land stack a"
+git -C "$uc_repo" push --quiet origin main
+git -C "$uc_parent/stack" rebase --quiet --onto main uc-stack-a
+git -C "$uc_repo" branch --quiet -D uc-stack-a
+git -C "$uc_parent/stack" push --quiet origin uc-stack-b:main
+git -C "$uc_repo" pull --quiet --ff-only origin main
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "an amended commit of an earlier stacked branch does not pin the worktree" \
+  $'remove-worktree\t'"$uc_parent/stack"$'\tmerged\tuc-stack-b' "$uc_out"
+# A reviewer's scratch commit on another branch, reset away there.
+uc_repo=$(_merged_worktree_repo uc-review "$uc_parent/review")
+git -C "$uc_parent/review" switch --quiet -c uc-review-scratch
+_commit_file "$uc_parent/review" scratch.txt scratch "review scratch"
+git -C "$uc_parent/review" reset --quiet --hard HEAD~1
+git -C "$uc_parent/review" switch --quiet uc-review
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a commit reset away on another branch does not pin the worktree" \
+  $'remove-worktree\t'"$uc_parent/review"$'\tmerged\tuc-review' "$uc_out"
+# A branch rebase leaves its old tip behind, but that tip is the branch's
+# own, by its reflog: even when no proof covers it (a resolved conflict
+# changed the landed content), the worktree goes once the result lands.
+uc_repo=$(_merged_worktree_repo uc-resolved "$uc_parent/resolved")
+_commit_file "$uc_parent/resolved" resolved.txt branch "branch side"
+_commit_file "$uc_repo" resolved.txt main "main side"
+if ! git -C "$uc_parent/resolved" rebase --quiet main >/dev/null 2>&1; then
+  printf 'merged by hand\n' >"$uc_parent/resolved/resolved.txt"
+  git -C "$uc_parent/resolved" add resolved.txt
+  GIT_EDITOR=true git -C "$uc_parent/resolved" rebase --continue >/dev/null 2>&1
+fi
+git -C "$uc_parent/resolved" push --quiet origin uc-resolved:main
+git -C "$uc_repo" pull --quiet --ff-only origin main
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "a branch rebase's own old tip does not pin the worktree" \
+  $'remove-worktree\t'"$uc_parent/resolved"$'\tmerged\tuc-resolved' "$uc_out"
+# Leaving a detached HEAD for a branch does not always write a checkout
+# entry, so detached work is protected wherever HEAD went next. Sets uc_repo
+# to a clone whose merged branch $1 is checked out in $uc_parent/$1, then
+# detaches that worktree and commits there, setting uc_oid to the commit.
+_detached_work_worktree() {
+  uc_repo=$(_merged_worktree_repo "$1" "$uc_parent/$1")
+  git -C "$uc_parent/$1" switch --quiet --detach
+  _commit_file "$uc_parent/$1" "$1-work.txt" work "detached work"
+  uc_oid=$(git -C "$uc_parent/$1" rev-parse HEAD)
+}
+# A branch behind main with its own commit, for rebasing onto main.
+_behind_branch() {
+  git -C "$uc_repo" branch "$1" main~1
+  git -C "$uc_repo" worktree add --quiet "$uc_parent/$1-seed" "$1"
+  _commit_file "$uc_parent/$1-seed" "$1.txt" "${2:-topic}" "topic work"
+  git -C "$uc_repo" worktree remove "$uc_parent/$1-seed"
+}
+_assert_detached_work_kept() {
+  uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+  _assert_contains "$2" $'keep-branch\t'"$1"$'\tunique-commits\t'"$uc_oid" "$uc_out"
+}
+_detached_work_worktree uc-hole-rebase
+_commit_file "$uc_repo" mainline.txt more "more mainline work"
+_behind_branch uc-hole-rebase-topic
+git -C "$uc_parent/uc-hole-rebase" rebase --quiet main uc-hole-rebase-topic >/dev/null 2>&1
+git -C "$uc_parent/uc-hole-rebase" switch --quiet uc-hole-rebase
+_assert_detached_work_kept uc-hole-rebase \
+  "detached work left by \`git rebase <upstream> <branch>\` keeps the worktree"
+_detached_work_worktree uc-hole-abort
+_commit_file "$uc_repo" uc-hole-abort-topic.txt main "conflicting mainline work"
+_behind_branch uc-hole-abort-topic topic
+git -C "$uc_parent/uc-hole-abort" rebase --quiet main uc-hole-abort-topic >/dev/null 2>&1 ||
+  git -C "$uc_parent/uc-hole-abort" rebase --abort
+git -C "$uc_parent/uc-hole-abort" switch --quiet uc-hole-abort
+_assert_contains "the abort fixture aborted a rebase" "(abort)" \
+  "$(git -C "$uc_parent/uc-hole-abort" log -g --format=%gs HEAD)"
+_assert_detached_work_kept uc-hole-abort \
+  "detached work left by an aborted branch rebase keeps the worktree"
+_detached_work_worktree uc-hole-uptodate
+# Main moves on first, so the branch is not an ancestor of the detached work.
+_commit_file "$uc_repo" uptodate.txt more "mainline moves on"
+git -C "$uc_repo" branch uc-hole-uptodate-topic main
+git -C "$uc_parent/uc-hole-uptodate" rebase --quiet main uc-hole-uptodate-topic >/dev/null 2>&1
+git -C "$uc_parent/uc-hole-uptodate" switch --quiet uc-hole-uptodate
+_assert_contains "the up-to-date fixture's rebase only checked out its branch" \
+  "rebase: checkout uc-hole-uptodate-topic" \
+  "$(git -C "$uc_parent/uc-hole-uptodate" log -g --format=%gs HEAD)"
+_assert_detached_work_kept uc-hole-uptodate \
+  "detached work left by an up-to-date branch rebase keeps the worktree"
+_detached_work_worktree uc-hole-orphan
+git -C "$uc_parent/uc-hole-orphan" checkout --quiet --orphan uc-hole-orphan-new
+git -C "$uc_parent/uc-hole-orphan" commit --quiet -m "orphan start"
+git -C "$uc_parent/uc-hole-orphan" switch --quiet uc-hole-orphan
+_assert_detached_work_kept uc-hole-orphan \
+  "detached work left by a new orphan branch keeps the worktree"
+_detached_work_worktree uc-hole-tool
+GIT_REFLOG_ACTION=mytool git -C "$uc_parent/uc-hole-tool" checkout --quiet uc-hole-tool
+_assert_contains "the tool fixture recorded its own action" "mytool" \
+  "$(git -C "$uc_parent/uc-hole-tool" log -g -n 1 --format=%gs HEAD)"
+_assert_detached_work_kept uc-hole-tool \
+  "detached work left by a tool's own reflog action keeps the worktree"
+# A branch this run deletes vouches for its tip in another worktree's HEAD
+# reflog, even unlanded: here --gone deletes it once its remote branch is
+# gone, and the worktree that once had it checked out still goes.
+uc_repo=$(_merged_worktree_repo uc-ret-b "$uc_parent/ret")
+# Made detached first, so the deleted branch's reflog names only its tip:
+# the earlier commit is excused by being that tip's history alone.
+git -C "$uc_parent/ret" switch --quiet --detach
+_commit_file "$uc_parent/ret" ret1.txt ret "never landed work one"
+_commit_file "$uc_parent/ret" ret2.txt ret "never landed work two"
+git -C "$uc_parent/ret" switch --quiet -c uc-ret-a
+git -C "$uc_parent/ret" push --quiet -u origin uc-ret-a
+git -C "$uc_parent/ret" push --quiet origin --delete uc-ret-a
+git -C "$uc_parent/ret" switch --quiet uc-ret-b
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --gone --remove-worktrees 2>/dev/null)
+_assert_contains "the gone branch is deleted first" \
+  $'delete-branch\tuc-ret-a\tupstream-gone' "$uc_out"
+_assert_contains "a branch deleted this run does not pin a worktree it was once in" \
+  $'remove-worktree\t'"$uc_parent/ret"$'\tmerged\tuc-ret-b' "$uc_out"
+# A detached HEAD's own history is its merge proof's concern: an ancestor it
+# moved away from and back past does not pin it.
+hh_repo=$(_clone_remote)
+hh_dir="$(_tmpdir)/detached"
+git -C "$hh_repo" worktree add --quiet --detach "$hh_dir" main
+_commit_file "$hh_dir" hh.txt one "first detached step"
+hh_a=$(git -C "$hh_dir" rev-parse HEAD)
+_commit_file "$hh_dir" hh.txt two "second detached step"
+hh_b=$(git -C "$hh_dir" rev-parse HEAD)
+git -C "$hh_dir" checkout --quiet --detach "$hh_a"
+git -C "$hh_dir" checkout --quiet --detach "$hh_b"
+_commit_file "$hh_repo" hh.txt two "land both detached steps"
+git -C "$hh_repo" push --quiet origin main
+uc_out=$(git -C "$hh_repo" cleanup-repo --porcelain --worktree "$hh_dir" 2>/dev/null)
+_assert_contains "an ancestor in a detached HEAD's own history does not pin it" \
+  $'remove-worktree\t'"$hh_dir"$'\t' "$uc_out"
+# Commits HEAD discarded while detached are held only by its reflog. Each
+# case starts from detached work in a worktree on a merged branch (see
+# _detached_work_worktree) and ends back on that branch.
+_detached_work_worktree uc-dreset
+git -C "$uc_parent/uc-dreset" reset --quiet --hard HEAD~1
+git -C "$uc_parent/uc-dreset" switch --quiet uc-dreset
+_assert_detached_work_kept uc-dreset \
+  "detached work reset away keeps the worktree"
+_detached_work_worktree uc-drefresh
+_commit_file "$uc_repo" refresh.txt refresh "mainline moves on"
+git -C "$uc_parent/uc-drefresh" reset --quiet --hard main
+git -C "$uc_parent/uc-drefresh" switch --quiet uc-drefresh
+_assert_detached_work_kept uc-drefresh \
+  "detached work dropped by a reset to a newer main keeps the worktree"
+_detached_work_worktree uc-damend
+git -C "$uc_parent/uc-damend" commit --quiet --amend -m "amended detached work"
+uc_oid=$(git -C "$uc_parent/uc-damend" rev-parse HEAD)
+git -C "$uc_parent/uc-damend" reset --quiet --hard main
+git -C "$uc_parent/uc-damend" switch --quiet uc-damend
+_assert_detached_work_kept uc-damend \
+  "detached work amended and then reset away keeps the worktree"
+_detached_work_worktree uc-dabort
+uc_detached=$uc_oid
+_commit_file "$uc_repo" abort-base.txt base "mainline moves on"
+GIT_SEQUENCE_EDITOR="printf 'break\n' >>" git -C "$uc_parent/uc-dabort" rebase \
+  --quiet -i main >/dev/null 2>&1
+_assert_not_contains "the stopped rebase made a new commit" "$uc_detached" \
+  "$(git -C "$uc_parent/uc-dabort" rev-parse HEAD)"
+_commit_file "$uc_parent/uc-dabort" manual.txt manual "work during the stop"
+uc_oid=$(git -C "$uc_parent/uc-dabort" rev-parse HEAD)
+git -C "$uc_parent/uc-dabort" rebase --abort
+git -C "$uc_repo" branch uc-dabort-keep "$(git -C "$uc_parent/uc-dabort" rev-parse HEAD)"
+git -C "$uc_parent/uc-dabort" switch --quiet uc-dabort
+_assert_detached_work_kept uc-dabort \
+  "a commit made during a stopped detached rebase, then aborted, keeps the worktree"
+# Expiry drops old unreachable reflog entries, but a surviving entry's old
+# side still names the commit, and Git keeps it alive through that entry.
+uc_day=86400
+uc_now=$(date +%s)
+uc_repo=$(_merged_worktree_repo uc-expired "$uc_parent/uc-expired")
+GIT_COMMITTER_DATE="@$((uc_now - 40 * uc_day)) +0000" \
+  git -C "$uc_parent/uc-expired" switch --quiet --detach
+GIT_COMMITTER_DATE="@$((uc_now - 40 * uc_day)) +0000" \
+  git -C "$uc_parent/uc-expired" commit --quiet --allow-empty -m "old detached work"
+uc_oid=$(git -C "$uc_parent/uc-expired" rev-parse HEAD)
+GIT_COMMITTER_DATE="@$((uc_now - 20 * uc_day)) +0000" \
+  git -C "$uc_parent/uc-expired" checkout --quiet --detach main
+git -C "$uc_parent/uc-expired" switch --quiet uc-expired
+git -C "$uc_parent/uc-expired" reflog expire --all
+_assert_not_contains "expiry dropped the entry that made the old commit" "$uc_oid" \
+  "$(git -C "$uc_parent/uc-expired" log -g --format=%H HEAD)"
+_assert_detached_work_kept uc-expired \
+  "a commit only an expired entry's survivor names keeps the worktree"
+# The same with a gap: newer detached work after it, kept alive by a branch,
+# and gc in between.
+uc_repo=$(_merged_worktree_repo uc-gap "$uc_parent/uc-gap")
+GIT_COMMITTER_DATE="@$((uc_now - 40 * uc_day)) +0000" \
+  git -C "$uc_parent/uc-gap" switch --quiet --detach
+GIT_COMMITTER_DATE="@$((uc_now - 40 * uc_day)) +0000" \
+  git -C "$uc_parent/uc-gap" commit --quiet --allow-empty -m "old detached work"
+uc_oid=$(git -C "$uc_parent/uc-gap" rev-parse HEAD)
+GIT_COMMITTER_DATE="@$((uc_now - 20 * uc_day)) +0000" \
+  git -C "$uc_parent/uc-gap" checkout --quiet --detach main
+GIT_COMMITTER_DATE="@$((uc_now - 10 * uc_day)) +0000" \
+  git -C "$uc_parent/uc-gap" commit --quiet --allow-empty -m "newer detached work"
+git -C "$uc_repo" branch uc-gap-newer "$(git -C "$uc_parent/uc-gap" rev-parse HEAD)"
+git -C "$uc_parent/uc-gap" switch --quiet uc-gap
+git -C "$uc_repo" gc --quiet
+_assert_not_contains "gc dropped the entry that made the old commit" "$uc_oid" \
+  "$(git -C "$uc_parent/uc-gap" log -g --format=%H HEAD)"
+_assert_detached_work_kept uc-gap \
+  "a commit only an entry's old side names after gc keeps the worktree"
+# Reftable reflogs keep no file to read old sides from, so a worktree whose
+# HEAD reflog has entries is kept rather than judged from new sides alone.
+if git init --quiet --ref-format=reftable "$(_tmpdir)/probe" >/dev/null 2>&1; then
+  rt_remote=$(_tmpdir)
+  rt_repo="$(_tmpdir)/repo"
+  git init --quiet --bare --initial-branch=main "$rt_remote"
+  git clone --quiet --ref-format=reftable "$rt_remote" "$rt_repo" 2>/dev/null
+  git -C "$rt_repo" config user.email test@test.com
+  git -C "$rt_repo" config user.name Test
+  _commit_file "$rt_repo" README.md base base
+  git -C "$rt_repo" push --quiet origin main
+  git -C "$rt_repo" worktree add --quiet -b rt-feat "$(_tmpdir)/wt"
+  uc_out=$(git -C "$rt_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+  _assert_contains "a reftable worktree with a HEAD reflog is kept" \
+    $'keep-branch\trt-feat\tuninspectable\t' "$uc_out"
+else
+  printf 'skip - reftable cases need Git with --ref-format\n'
+fi
+# A worktree that once had another branch checked out still lists that
+# branch's commits in its HEAD reflog. When this run deletes that branch as
+# merged, its commits do not keep the worktree, in a dry run or a real one.
+uc_repo=$(_merged_worktree_repo uc-reused "$uc_parent/reused")
+git -C "$uc_parent/reused" switch --quiet -c uc-earlier
+_commit_file "$uc_parent/reused" earlier.txt earlier "earlier work"
+git -C "$uc_parent/reused" switch --quiet uc-reused
+_commit_file "$uc_repo" earlier.txt earlier "land earlier work"
+git -C "$uc_repo" push --quiet origin main
+for uc_mode in --dry-run ""; do
+  uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees \
+    ${uc_mode:+"$uc_mode"} 2>/dev/null)
+  _assert_contains "a branch deleted this run does not pin a reused worktree (${uc_mode:-real})" \
+    "remove-worktree"$'\t'"$uc_parent/reused"$'\tmerged\tuc-reused' "$uc_out"
+done
+
+# A branch this run deletes drops the commits its reflog names (here one
+# reset away there), so they do not pin a worktree it was once in, whichever
+# of the two the run reaches first, in a dry run or a real one.
+for uc_order in "uc-zz-order uc-aa-order" "uc-aa-order2 uc-zz-order2"; do
+  read -r uc_wt_branch uc_gone_branch <<<"$uc_order"
+  uc_repo=$(_merged_worktree_repo "$uc_wt_branch" "$uc_parent/$uc_wt_branch")
+  git -C "$uc_parent/$uc_wt_branch" switch --quiet -c "$uc_gone_branch"
+  _commit_file "$uc_parent/$uc_wt_branch" order-scratch.txt scratch "scratch work"
+  git -C "$uc_parent/$uc_wt_branch" reset --quiet --hard HEAD~1
+  _commit_file "$uc_parent/$uc_wt_branch" order.txt order "order work"
+  git -C "$uc_parent/$uc_wt_branch" switch --quiet "$uc_wt_branch"
+  git -C "$uc_repo" merge --quiet --ff-only "$uc_gone_branch"
+  git -C "$uc_repo" push --quiet origin main
+  for uc_mode in --dry-run ""; do
+    uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees \
+      ${uc_mode:+"$uc_mode"} 2>/dev/null)
+    _assert_contains "a deleted branch's reflog does not pin a worktree it was once in ($uc_order, ${uc_mode:-real})" \
+      "remove-worktree"$'\t'"$uc_parent/$uc_wt_branch"$'\tmerged\t'"$uc_wt_branch" "$uc_out"
+  done
+done
+# Detached work saved under a remote branch, a local branch, or a tag after
+# two amends: the save reaches the work, and the amends replaced what came
+# before, so nothing pins the worktree.
+for uc_save in remote branch tag; do
+  uc_repo=$(_merged_worktree_repo "uc-save-$uc_save" "$uc_parent/save-$uc_save")
+  git -C "$uc_parent/save-$uc_save" switch --quiet --detach
+  _commit_file "$uc_parent/save-$uc_save" save1.txt one "saved work one"
+  _commit_file "$uc_parent/save-$uc_save" save2.txt two "saved work two"
+  git -C "$uc_parent/save-$uc_save" commit --quiet --amend -m "saved work two, amended"
+  git -C "$uc_parent/save-$uc_save" commit --quiet --amend -m "saved work two, final"
+  case "$uc_save" in
+    remote)
+      git -C "$uc_parent/save-$uc_save" push --quiet origin HEAD:refs/heads/uc-saved
+      git -C "$uc_repo" fetch --quiet origin
+      ;;
+    branch) git -C "$uc_repo" branch uc-saved "$(git -C "$uc_parent/save-$uc_save" rev-parse HEAD)" ;;
+    tag) git -C "$uc_repo" tag uc-saved "$(git -C "$uc_parent/save-$uc_save" rev-parse HEAD)" ;;
+  esac
+  git -C "$uc_parent/save-$uc_save" switch --quiet "uc-save-$uc_save"
+  uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+  _assert_contains "detached work saved under a $uc_save does not pin the worktree" \
+    $'remove-worktree\t'"$uc_parent/save-$uc_save"$'\tmerged\tuc-save-'"$uc_save" "$uc_out"
+done
+# The stash is shared, and a stash made on detached work reaches that work.
+uc_repo=$(_merged_worktree_repo uc-stash "$uc_parent/stash")
+git -C "$uc_parent/stash" switch --quiet --detach
+_commit_file "$uc_parent/stash" stash-work.txt work "detached work"
+printf 'pending\n' >>"$uc_parent/stash/stash-work.txt"
+git -C "$uc_parent/stash" stash --quiet
+git -C "$uc_parent/stash" switch --quiet uc-stash
+uc_out=$(git -C "$uc_repo" cleanup-repo --porcelain --remove-worktrees 2>/dev/null)
+_assert_contains "detached work the stash reaches does not pin the worktree" \
+  $'remove-worktree\t'"$uc_parent/stash"$'\tmerged\tuc-stash' "$uc_out"
+# The gate's Git processes do not grow with the HEAD reflog: a worktree with
+# 400 amends of its branch costs as many as one with 4. Nor with the
+# candidates that need a proof: after eight failed proofs the rest pin, so 20
+# unprovable detached commits cost as many as 9.
+_count_gate_git() {
+  local entries="$1" mode="${2:-amend}" repo dir bin count_file i
+
+  dir="$uc_parent/count-$mode-$entries"
+  repo=$(_merged_worktree_repo "uc-count-$mode-$entries" "$dir")
+  # Each fixture commit runs `git maintenance run --auto --detach`. Over
+  # hundreds of commits, Git 2.54's geometric repack can start in the
+  # background and drop a just-written commit that the reflog still names.
+  # Cleanup then can't inspect the reflog, keeps the worktree as
+  # uninspectable, and stops early, so the counts would differ by chance.
+  git -C "$repo" config maintenance.auto false
+  git -C "$repo" config gc.auto 0
+  if [[ "$mode" == amend ]]; then
+    for ((i = 0; i < entries; i++)); do
+      git -C "$dir" commit --quiet --allow-empty --amend -m "amend $i"
+    done
+    git -C "$dir" reset --quiet --hard main
+  else
+    git -C "$dir" switch --quiet --detach
+    for ((i = 0; i < entries; i++)); do
+      _commit_file "$dir" "lost-$i.txt" "lost $i" "unprovable work $i"
+      git -C "$dir" reset --quiet --hard HEAD~1
+    done
+    git -C "$dir" switch --quiet "uc-count-$mode-$entries"
+  fi
+  bin=$(_tmpdir)
+  count_file="$bin/count"
+  cat >"$bin/git" <<'EOF_GIT'
+#!/usr/bin/env bash
+printf x >>"$UC_COUNT_FILE"
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF_GIT
+  chmod +x "$bin/git"
+  # The run's output is kept beside the count so a mismatch can show why one
+  # run took a different path (an early exit, say) instead of only the counts.
+  (cd "$repo" && UC_COUNT_FILE="$count_file" PATH="$bin:$PATH" \
+    "$ROOT/bin/git-cleanup-repo" --no-update-base \
+    --no-fetch --worktree "$dir" --porcelain >"$uc_parent/count-$mode-$entries.out" 2>&1)
+  wc -c <"$count_file" | tr -d ' '
+}
+# @brief Compare two gate runs' Git process counts, showing both runs' output
+# when they differ.
+_assert_gate_counts() {
+  local name="$1" small="$2" large="$3" mode="${4:-amend}" small_count large_count
+
+  small_count=$(_count_gate_git "$small" "$mode")
+  large_count=$(_count_gate_git "$large" "$mode")
+  _assert_eq "$name" "$small_count" "$large_count"
+  if [[ "$small_count" != "$large_count" ]]; then
+    printf '  output for %s entries:\n' "$small" >&2
+    sed 's/^/    /' "$uc_parent/count-$mode-$small.out" >&2
+    printf '  output for %s entries:\n' "$large" >&2
+    sed 's/^/    /' "$uc_parent/count-$mode-$large.out" >&2
+  fi
+}
+_assert_gate_counts \
+  "the worktree gate runs as many Git processes for 400 reflog entries as for 4" 4 400
+_assert_gate_counts \
+  "the worktree gate runs as many Git processes for 20 unprovable commits as for 9" 9 20 lost
+
+gt_test_part_finish "$_failures"

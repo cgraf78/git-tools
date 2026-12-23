@@ -422,6 +422,27 @@ for common in "$ROOT"/test/*/common.sh; do
     fail "a part of $suite that stops early fails"
     cat "$output" >&2
   fi
+  # The exit trap must pass on the part's own result. A trap that loses it
+  # turns every failed case into a passing run.
+  for ending in "0 gt_test_part_finish 0" "1 gt_test_part_finish 1" \
+    "143 kill -TERM \$\$"; do
+    expected=${ending%% *}
+    if [[ "$expected" == 143 ]] && gt_test_signal_ignored TERM; then
+      pass "a part of $suite exits $expected: skipped, TERM is ignored"
+      continue
+    fi
+    entry_status=0
+    # shellcheck disable=SC2016 # expanded by the inner shell.
+    TMPDIR="$runner_tmp" "$BASH" -c '. "$1" || exit 99; eval "$2"' ending \
+      "$common" "${ending#* }" >"$output" 2>&1 || entry_status=$?
+    if [[ "$entry_status" == "$expected" ]]; then
+      pass "a part of $suite exits $expected after ${ending#* }"
+    else
+      fail "a part of $suite exits $expected after ${ending#* }"
+      printf 'exit status: %s\n' "$entry_status" >&2
+      cat "$output" >&2
+    fi
+  done
 done
 
 # The default worker count follows the CPUs within bounds, except on Android.

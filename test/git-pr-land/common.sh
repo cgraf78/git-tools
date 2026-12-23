@@ -21,9 +21,9 @@ _failures=0
 . "$ROOT/test/lib/test-temp.sh"
 gt_test_temp_init || exit 1
 _on_exit() {
-  local status
+  local status=$? # On its own line, `local` would set $? to 0.
 
-  status=$(gt_test_part_exit_status "$?")
+  status=$(gt_test_part_exit_status "$status")
   (exit "$status")
   _gt_test_temp_on_exit
 }

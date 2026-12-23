@@ -44,9 +44,9 @@ _tmpdir() {
 
 _bg_pids=()
 _cleanup() {
-  local status pid
+  local status=$? pid # On its own line, `local` would set $? to 0.
 
-  status=$(gt_test_part_exit_status "$?")
+  status=$(gt_test_part_exit_status "$status")
   trap - EXIT HUP INT TERM
   # Parked processes from the in-use cases must not outlive an interrupted run.
   for pid in ${_bg_pids[@]+"${_bg_pids[@]}"}; do

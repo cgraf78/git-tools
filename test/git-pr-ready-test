@@ -71,8 +71,11 @@ _write_gh_stub() {
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Like gh when a stale stored login sits beside a valid token variable: the
+# plain check fails, and only the account that gh would use passes.
 if [[ "$1 $2" == "auth status" ]]; then
-  exit 0
+  [[ "$3" == --active ]]
+  exit
 fi
 
 if [[ "$1 $2" == "repo view" ]]; then

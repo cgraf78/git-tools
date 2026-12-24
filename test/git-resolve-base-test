@@ -7,10 +7,10 @@ PATH="$ROOT/bin:$PATH"
 export NO_COLOR=1
 
 # shellcheck source=test/lib/test-temp.sh
-. "$ROOT/test/lib/test-temp.sh"
+. "$ROOT/test/lib/test-temp.sh" || exit 1
 gt_test_temp_init || exit 1
 # shellcheck source=test/lib/hermetic-git.sh
-. "$ROOT/test/lib/hermetic-git.sh"
+. "$ROOT/test/lib/hermetic-git.sh" || exit 1
 gt_test_git_isolate "$GT_TEST_TEMP_ROOT" || exit 1
 
 _failures=0

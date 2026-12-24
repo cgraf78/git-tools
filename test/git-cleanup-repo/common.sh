@@ -64,7 +64,7 @@ trap 'exit 143' TERM
 # launcher earlier on PATH, or the caller's global, system, or XDG settings
 # (hooks, ignore rules, default branch), must not influence fixtures or the tool.
 # shellcheck source=test/lib/hermetic-git.sh
-. "$ROOT/test/lib/hermetic-git.sh"
+. "$ROOT/test/lib/hermetic-git.sh" || exit 1
 mkdir "$_suite_tmp_root/bin" "$_suite_tmp_root/home" || exit 1
 _hermetic_bin=$(gt_test_git_bin "$_suite_tmp_root/bin") || exit 1
 # Inherited Git variables (repository-local ones from a hook or alias,
@@ -78,6 +78,7 @@ while IFS= read -r _name; do
   esac
 done < <(compgen -e)
 unset BASH_ENV _name
+gt_test_start_dir "$_suite_tmp_root" || exit 1
 # Fake `git` programs on PATH inject failures below, so the tools must use PATH
 # Git instead of Git's own binary; the cases that test that lookup unset this.
 export GIT_TOOLS_TEST_PATH_GIT=1

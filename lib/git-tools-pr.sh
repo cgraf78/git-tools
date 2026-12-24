@@ -129,7 +129,8 @@ gt_gh_pr() {
 # lines end on purpose. In doubt a line stays as it is, for a missing join only
 # looks odd while a wrong one can change what a command or a table says.
 gt_join_wrapped_lines() {
-  # Bytes, so that every awk counts alike and none rejects a text.
+  # Bytes, so that no awk rejects a text. Some always read UTF-8 characters, so
+  # the program must not name single bytes.
   LC_ALL=C awk '
     function indent(s) {
       match(s, /^[ \t]*/)
@@ -156,6 +157,11 @@ gt_join_wrapped_lines() {
     function special(s) {
       return s ~ /^[ \t]*(#+([ \t]|$)|>|[|]|\[[^]]*\]:)/ ||
         s ~ /^[ \t]*(=+|-+|[-*_][ \t]*[-*_][ \t]*[-*_][-*_ \t]*)[ \t]*$/
+    }
+    # Starts with a sign from U+2010 to U+2FFF, or with an emoji. As strings, the
+    # bytes and the characters of UTF-8 have the same order.
+    function symbol(s) {
+      return s >= "‐" && s < "⿿" || s >= "🀀"
     }
     function opens_fence(s) {
       return s ~ /^(```+[^`]*|~~~+.*)$/
@@ -196,7 +202,8 @@ gt_join_wrapped_lines() {
       if (below ~ /[|]/) return 0
       # A commit trailer, or a mark that is no list to Markdown but one to people:
       # "(1)", "a)", a bullet or another symbol.
-      if (below ~ /^[ \t]*([A-Z][A-Za-z]*(-[A-Za-z]+)+:[ \t]|[(]?[0-9A-Za-z][)]|\342|\360)/)
+      if (below ~ /^[ \t]*([A-Z][A-Za-z]*(-[A-Za-z]+)+:[ \t]|[(]?[0-9A-Za-z][)])/ ||
+        symbol(first_word(below)))
         return 0
       above = content(above)
       # A bold line is a title of what follows.

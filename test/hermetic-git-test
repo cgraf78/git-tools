@@ -6,6 +6,15 @@ ROOT=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 helper="$ROOT/test/lib/hermetic-git.sh"
 # Probe children below compare exact output; only the hostile case sets its own.
 unset BASH_ENV
+# This suite tests the isolation, so it needs its own: started from a Git hook
+# or `git rebase -x`, it would inherit GIT_DIR, which outranks `git -C`.
+while IFS= read -r name; do
+  case "$name" in
+    GIT_TOOLS_TEST_*) ;;
+    GIT_*) unset "$name" ;;
+  esac
+done < <(compgen -e)
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 failures=0
 sandbox=$(mktemp -d "${TMPDIR:-/tmp}/git-tools-hermetic-git-test.XXXXXX") || exit 1
 trap 'rm -rf -- "$sandbox"' EXIT
@@ -13,6 +22,8 @@ trap 'rm -rf -- "$sandbox"' EXIT
 # physical path (macOS TMPDIR is /var/..., a symlink to /private/var/...,
 # and often ends in a slash).
 sandbox=$(cd -P -- "$sandbox" && pwd) || exit 1
+[[ "$sandbox" == /?* ]] || exit 1
+export GIT_CEILING_DIRECTORIES="$sandbox:${sandbox%/*}"
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -101,7 +112,7 @@ HOME="$hostile_home" XDG_CONFIG_HOME="$hostile_home/.config" \
       printf "home=%s\n" "$HOME"
       printf "global=%s\n" "$GIT_CONFIG_GLOBAL"
       printf "inherited=%s\n" "$(compgen -e | grep "^GIT_" | grep -v "^GIT_TOOLS_TEST_" |
-        grep -Ev "^GIT_CONFIG_(NOSYSTEM|GLOBAL)$" | sort | tr "\n" " ")"
+        grep -Ev "^GIT_(CONFIG_(NOSYSTEM|GLOBAL)|CEILING_DIRECTORIES)$" | sort | tr "\n" " ")"
       printf "keep=%s\n" "${GIT_TOOLS_TEST_KEEP:-}"
       git init -q "$repo" && printf "init=ok\n"
       git -C "$repo" config user.name Test
@@ -195,9 +206,66 @@ slash_home=$(TEST_HELPER="$helper" /bin/bash -c '
 assert_eq "a non-canonical root yields a canonical HOME" \
   "$(cd -P -- "$sandbox/slash-root" && pwd)/git-home" "$slash_home"
 
+# A fixture that lost its path means the current directory. Isolate a suite that
+# starts in a repository, with its root below that repository too, and let it
+# make the usual changes without a path.
+lost="$sandbox/lost-repo"
+mkdir -p "$lost/root" || exit 1
+"$real_git" -c init.templateDir= init -q "$lost" || exit 1
+"$real_git" -C "$lost" -c user.name=Test -c user.email=test@example.invalid \
+  -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m sentinel || exit 1
+lost_config=$(cat "$lost/.git/config")
+lost_refs=$("$real_git" -C "$lost" for-each-ref)
+# shellcheck disable=SC2016 # the child shell expands its own parameters.
+lost_log=$(cd "$lost" && TEST_HELPER="$helper" /bin/bash -c '
+  . "$TEST_HELPER"
+  gt_test_git_isolate "$1" || exit 1
+  repo=""
+  mkdir "$1/fixture"
+  for command in "config core.bare true" "worktree add ../lost" "branch lost"; do
+    (cd "$repo" && git $command) >/dev/null 2>&1 && echo "ran in the current directory: $command"
+    git -C "$repo" $command >/dev/null 2>&1 && echo "ran with an empty -C: $command"
+    git -C .. $command >/dev/null 2>&1 && echo "ran one folder up: $command"
+    git -C "$1/fixture" $command >/dev/null 2>&1 && echo "ran above a fixture: $command"
+  done
+  echo finished
+' _ "$lost/root" 2>&1)
+assert_eq "Git finds no repository without a fixture path" finished "$lost_log"
+if [[ -z "${GIT_TOOLS_TEST_NESTED:-}" ]]; then
+  # This suite again, as a hook of that repository would start it.
+  nested_rc=0
+  (cd "$lost" && GIT_DIR="$lost/.git" GIT_WORK_TREE="$lost" GIT_TOOLS_TEST_NESTED=1 \
+    "$BASH" "$ROOT/test/hermetic-git-test") >/dev/null 2>&1 || nested_rc=$?
+  assert_eq "this suite passes inside a Git hook" 0 "$nested_rc"
+fi
+assert_eq "the caller's repository keeps its settings" "$lost_config" "$(cat "$lost/.git/config")"
+assert_eq "the caller's repository keeps its branches" "$lost_refs" \
+  "$("$real_git" -C "$lost" for-each-ref)"
+
+relative_rc=0
+# shellcheck disable=SC2016 # as above.
+(cd "$lost" && TEST_HELPER="$helper" /bin/bash -c '
+  . "$TEST_HELPER"
+  gt_test_start_dir "$1"
+' _ "") >/dev/null 2>&1 || relative_rc=$?
+assert_eq "an empty root is refused" 1 "$relative_rc"
+
+# Without a helper, a suite would go on with no protection at all.
+unguarded=""
+for suite in "$ROOT"/test/*-test "$ROOT"/test/*/{common.sh,*-test}; do
+  # This suite loads the helper in the shells it tests.
+  [[ "$suite" != */hermetic-git-test ]] || continue
+  # shellcheck disable=SC2016 # the suites' own text.
+  loads=$(grep -E '^[[:space:]]*((\.|source) .*(test/lib/|/common\.sh)|gt_test_(git_isolate|start_dir) )' \
+    "$suite" | grep -v ' || exit 1$')
+  [[ -z "$loads" ]] || unguarded+=" ${suite#"$ROOT/test/"}"
+done
+assert_eq "every suite stops when a test helper does not load" "" "$unguarded"
+
 # Every suite must opt in before its first command, so a new suite cannot
-# silently run against the caller's configuration. Exempt suites run no Git;
-# the unmigrated ones are owned by separate work and should adopt the helper.
+# silently run against the caller's configuration. Exempt suites run no Git,
+# except this one, which isolates itself above. The unmigrated ones are owned by
+# separate work and should adopt the helper.
 exempt=" hermetic-git-test runner-test test-temp-test "
 unmigrated=" git-cleanup-repo-test git-pr-land-stack-test git-pr-land-test "
 for suite in "$ROOT"/test/*-test; do
@@ -213,6 +281,13 @@ for suite in "$ROOT"/test/*-test; do
         fail "${part#"$ROOT/test/"} sources its suite's setup"
       fi
     done
+  fi
+  if [[ "$unmigrated" == *" $name "* ]]; then
+    if grep -Eq '^gt_test_start_dir "\$[A-Za-z_]+" \|\| exit 1$' "$setup"; then
+      pass "$name starts in an empty directory"
+    else
+      fail "$name starts in an empty directory"
+    fi
   fi
   [[ "$exempt$unmigrated" != *" $name "* ]] || continue
   if grep -Eq '^[[:space:]]*gt_test_git_isolate ' "$setup"; then

@@ -13,7 +13,7 @@ _failures=0
 # shellcheck source=test/lib/suite-parts.sh
 . "$ROOT/test/lib/suite-parts.sh" || exit 1
 # shellcheck source=test/lib/test-temp.sh
-. "$ROOT/test/lib/test-temp.sh"
+. "$ROOT/test/lib/test-temp.sh" || exit 1
 gt_test_temp_init || exit 1
 _on_exit() {
   local status=$? # On its own line, `local` would set $? to 0.
@@ -24,7 +24,7 @@ _on_exit() {
 }
 trap _on_exit EXIT
 # shellcheck source=test/lib/hermetic-git.sh
-. "$ROOT/test/lib/hermetic-git.sh"
+. "$ROOT/test/lib/hermetic-git.sh" || exit 1
 gt_test_git_isolate "$GT_TEST_TEMP_ROOT" || exit 1
 _tmpdir() { gt_test_temp_dir; }
 

@@ -16,6 +16,29 @@ gt_test_git_bin() {
   printf '%s\n' "$dir"
 }
 
+# Move the current suite to an empty directory below ROOT, an absolute path.
+#
+# An empty fixture path (`cd "$repo"`, `git -C "$repo"`) means the current
+# directory. Were that a checkout, a fixture's `git config` or `git worktree`
+# would change it. Here Git finds no repository: it searches neither ROOT nor
+# what is above it, where TMPDIR can lie inside one. A suite must name a
+# checkout to reach it. Call this after dropping inherited GIT_* variables.
+gt_test_start_dir() {
+  local root="$1"
+
+  # A relative one would point elsewhere from here on.
+  if [[ -n "${TMPDIR:-}" && "$TMPDIR" != /* ]]; then
+    printf 'hermetic-git: TMPDIR must be an absolute path: %s\n' "$TMPDIR" >&2
+    return 1
+  fi
+  if [[ "$root" != /?* ]] || ! mkdir "$root/start" || ! cd "$root/start"; then
+    printf 'hermetic-git: cannot enter a start directory below: %s\n' "$root" >&2
+    return 1
+  fi
+  unset OLDPWD
+  export GIT_CEILING_DIRECTORIES="$root:${root%/*}"
+}
+
 # Point the current suite at the real Git with private configuration.
 #
 # Fixtures and the tools under test both run plain `git`, so anything the
@@ -30,7 +53,8 @@ gt_test_git_bin() {
 # their own GIT_* and GIT_TOOLS_* variables per case after this point, so every
 # inherited GIT_* name is dropped except the `GIT_TOOLS_TEST_*` harness
 # namespace. HOME moves under ROOT, and the XDG cache, data, and state roots
-# follow it so tools cannot write into the caller's real directories.
+# follow it so tools cannot write into the caller's real directories. The suite
+# itself moves to an empty directory there (see gt_test_start_dir).
 #
 # Real Git is GIT_TOOLS_TEST_REAL_GIT when the caller sets it (to test a
 # specific build), otherwise the last `git` on PATH: the convention suites
@@ -64,6 +88,10 @@ gt_test_git_isolate() {
       GIT_*) unset "$name" ;;
     esac
   done < <(compgen -e)
+  gt_test_start_dir "$root" || return 1
+  # These send the links of install.sh to a place of the caller's choice.
+  unset PREFIX BIN_DIR SHARE_DIR MAN_DIR SHELL_INTEGRATION_DIR
+  unset BASH_COMPLETION_DIR ZSH_COMPLETION_DIR FISH_COMPLETION_DIR
   # An exported shell function named git would shadow the PATH entry in every
   # bash child, including the tools under test.
   unset -f git

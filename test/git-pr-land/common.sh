@@ -18,7 +18,7 @@ _failures=0
 # shellcheck source=test/lib/suite-parts.sh
 . "$ROOT/test/lib/suite-parts.sh" || exit 1
 # shellcheck source=test/lib/test-temp.sh
-. "$ROOT/test/lib/test-temp.sh"
+. "$ROOT/test/lib/test-temp.sh" || exit 1
 gt_test_temp_init || exit 1
 _on_exit() {
   local status=$? # On its own line, `local` would set $? to 0.
@@ -35,7 +35,7 @@ _tmpdir() { gt_test_temp_dir; }
 # and repository variables inherited from a Git hook or alias must not
 # influence fixtures or the tool.
 # shellcheck source=test/lib/hermetic-git.sh
-. "$ROOT/test/lib/hermetic-git.sh"
+. "$ROOT/test/lib/hermetic-git.sh" || exit 1
 # The Git under test: a caller can name a build, and test/run names the binary
 # behind macOS's /usr/bin/git.
 GIT_TOOLS_TEST_REAL_GIT=${GIT_TOOLS_TEST_REAL_GIT:-$(type -a -p git | tail -n 1)}
@@ -52,6 +52,7 @@ while IFS= read -r _name; do
   esac
 done < <(compgen -e)
 unset BASH_ENV _name
+gt_test_start_dir "$GT_TEST_TEMP_ROOT" || exit 1
 # Fake `git` programs on PATH inject failures below, so the tools must use PATH
 # Git instead of Git's own binary; the cases that test that lookup unset this.
 export GIT_TOOLS_TEST_PATH_GIT=1

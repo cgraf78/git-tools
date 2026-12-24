@@ -69,7 +69,9 @@ a row in its command table.
 - Command suites use `test/lib/test-temp.sh` for temp dirs and
   `gt_test_git_isolate` (`test/lib/hermetic-git.sh`) to move HOME and XDG
   under the suite root, with `GIT_CONFIG_NOSYSTEM=1` and a private
-  `GIT_CONFIG_GLOBAL`. A few suites set the same variables inline.
+  `GIT_CONFIG_GLOBAL`. A few suites set the same variables inline and call
+  `gt_test_start_dir`. Both start the suite in an empty directory where Git
+  finds no repository, so an empty fixture path cannot reach a checkout.
 - `GIT_TOOLS_TEST_PATH_GIT=1` makes the commands use the fake `git` on
   `PATH` instead of Git's exec-path binary. Suites put a fake `gh` on `PATH`;
   never let a test reach GitHub.

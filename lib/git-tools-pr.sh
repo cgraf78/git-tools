@@ -120,6 +120,194 @@ gt_gh_pr() {
     gh pr "$@" --repo "$GT_CURRENT_REPO_SPEC"
 }
 
+# @brief Join hard-wrapped Markdown lines of the text on stdin.
+#
+# GitHub shows a single newline in a pull request as a line break, so a commit
+# body wrapped at 72 columns looks broken there. A line is joined to the one
+# above when both are text of one paragraph or list item, the line above has at
+# most 100 columns, and the first word would have made it longer than 50: other
+# lines end on purpose. In doubt a line stays as it is, for a missing join only
+# looks odd while a wrong one can change what a command or a table says.
+gt_join_wrapped_lines() {
+  # Bytes, so that every awk counts alike and none rejects a text.
+  LC_ALL=C awk '
+    function indent(s) {
+      match(s, /^[ \t]*/)
+      s = substr(s, 1, RLENGTH)
+      gsub(/\t/, "    ", s)
+      return length(s)
+    }
+    function first_word(s) {
+      sub(/^[ \t]+/, "", s)
+      sub(/[ \t].*/, "", s)
+      return s
+    }
+    # Without the markers of the list items that start on this line.
+    function content(s) {
+      while (s ~ /^[ \t]*([-*+]|[0-9]+[.)])[ \t]/)
+        sub(/^[ \t]*([-*+]|[0-9]+[.)])[ \t]/, "", s)
+      sub(/^[ \t]+/, "", s)
+      return s
+    }
+    function item(s) {
+      return s ~ /^[ \t]*([-*+]|[0-9]+[.)])([ \t]|$)/
+    }
+    # Headings, their underlines, rules, quotes, table rows, link definitions.
+    function special(s) {
+      return s ~ /^[ \t]*(#+([ \t]|$)|>|[|]|\[[^]]*\]:)/ ||
+        s ~ /^[ \t]*(=+|-+|[-*_][ \t]*[-*_][ \t]*[-*_][-*_ \t]*)[ \t]*$/
+    }
+    function opens_fence(s) {
+      return s ~ /^(```+[^`]*|~~~+.*)$/
+    }
+    function table_rule(s) {
+      return s ~ /[|]/ && s ~ /-/ && s !~ /[^-|: \t]/
+    }
+    # One of several lines that each stand for themselves.
+    function row(s) {
+      s = content(s)
+      return s ~ /^[*_]*[A-Z][A-Za-z0-9 _-]*[*_]*:[*_]*([ \t]|$)/ || s ~ /[|]/ ||
+        s ~ /^[A-Z][a-z]+ [^ \t]*#[0-9]+[.]?$/
+    }
+    # A block of HTML: any of these names, or a line that is nothing but one tag.
+    # Text that only starts with a tag, such as <b>, is a paragraph.
+    function html(s) {
+      s = tolower(s)
+      return s ~ /^[ \t]*<[!?]/ ||
+        s ~ /^[ \t]*<\/?(address|blockquote|center|dd|details|div|dl|dt|h[1-6]|hr|li|ol|p|picture|pre|script|style|summary|table|tbody|td|textarea|tfoot|th|thead|tr|ul)([ \t\/>]|$)/ ||
+        (!held && s ~ /^[ \t]*<\/?[a-z][a-z0-9-]*([ \t][^<>]*)?\/?>[ \t]*$/)
+    }
+    # HTML that goes on over blank lines, up to its own end.
+    function html_end(s,   i, n, open, close_mark) {
+      s = tolower(s)
+      n = split("<!--|<pre|<script|<style|<textarea", open, "|")
+      split("-->|</pre>|</script>|</style>|</textarea>", close_mark, "|")
+      for (i = 1; i <= n; i++)
+        if (index(s, open[i]) && !index(substr(s, index(s, open[i])), close_mark[i]))
+          return close_mark[i]
+      return ""
+    }
+    function wrapped(above, below) {
+      if (above ~ /(  |\\|<br ?\/?>)$/) return 0
+      if (row(above) && row(below)) return 0
+      # Perhaps the head of a table, which text above it would become part of.
+      if (below ~ /[|]/) return 0
+      # A commit trailer, or a mark that is no list to Markdown but one to people:
+      # "(1)", "a)", a bullet or another symbol.
+      if (below ~ /^[ \t]*([A-Z][A-Za-z]*(-[A-Za-z]+)+:[ \t]|[(]?[0-9A-Za-z][)]|\342|\360)/)
+        return 0
+      above = content(above)
+      # A bold line is a title of what follows.
+      if (above ~ /^[*][*].*[*][*]$/) return 0
+      return above ~ /[ \t]/ && length(last) <= 100 &&
+        length(last) - indent(last) + 1 + length(first_word(below)) > 50
+    }
+    function flush() {
+      if (held) print text
+      held = 0
+    }
+    # Print a line as it is; the next one does not continue it.
+    function keep() {
+      flush()
+      print $0
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (fence != "") {
+        keep()
+        mark = line
+        gsub(/[ \t]/, "", mark)
+        if (index(mark, fence) == 1 && indent(line) < fence_indent + 4) {
+          gsub(substr(fence, 1, 1), "", mark)
+          if (mark == "") fence = ""
+        }
+        next
+      }
+      if (until != "") {
+        keep()
+        if (index(tolower(line), until)) until = ""
+        next
+      }
+      if (line ~ /^[ \t]*$/) {
+        keep()
+        verbatim = table = 0
+        next
+      }
+      # A table, unlike HTML, also ends where a block of code starts.
+      if (table && opens_fence(content(line))) verbatim = table = 0
+      if (verbatim) {
+        keep()
+        until = html_end(line)
+        next
+      }
+      # Without text above that it could continue, a line four columns further in
+      # than the text around it is code.
+      if (!held && indent(line) >= base + 4) {
+        keep()
+        next
+      }
+      if (!held && indent(line) < base) base = indent(line)
+      mark = content(line)
+      if (opens_fence(mark)) {
+        match(mark, /^(`+|~+)/)
+        fence = substr(mark, 1, RLENGTH)
+        fence_indent = indent(line)
+        if (item(line)) base = fence_indent + 2
+        keep()
+        next
+      }
+      if (html(mark)) {
+        # A comment or <pre> ends with its own mark, other HTML at a blank line.
+        verbatim = tolower(mark) !~ /^<(!--|pre|script|style|textarea)/
+        keep()
+        until = html_end(line)
+        next
+      }
+      if (table_rule(line)) {
+        verbatim = table = 1
+        keep()
+        next
+      }
+      if (special(line)) {
+        if (indent(line) < base) base = indent(line)
+        keep()
+        next
+      }
+      if (item(line)) {
+        flush()
+        base = indent(line) + length(first_word(line)) + 1
+        # "-     text": the marker, then code.
+        if (line ~ /^[ \t]*([-*+]|[0-9]+[.)])(     |\t\t)/) {
+          keep()
+          next
+        }
+      } else if (held && wrapped(last, line)) {
+        last = line
+        sub(/[ \t\f\r]+$/, "", text)
+        line = $0
+        sub(/^[ \t]+/, "", line)
+        text = text " " line
+        next
+      } else {
+        flush()
+      }
+      held = 1
+      last = line
+      text = $0
+    }
+    END { flush() }
+  '
+}
+
+# @brief Set REPLY to the pull request text TEXT without hard-wrapped lines.
+#
+# Falls back to the text itself: how it looks is no reason to fail.
+gt_pr_body() {
+  REPLY=$(printf '%s\n' "$1" | gt_join_wrapped_lines) && [[ -n "$REPLY" ]] ||
+    REPLY=$1
+}
+
 gt_current_branch() {
   git symbolic-ref -q --short HEAD 2>/dev/null ||
     gt_usage_error "detached HEAD is not supported"

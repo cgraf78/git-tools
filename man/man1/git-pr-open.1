@@ -60,6 +60,16 @@ Pull request body.
 .TP
 .BI "\-F, \-\-body-file " file
 Read pull request body from file.
+.IP
+GitHub shows every newline of a pull request as a line break, so hard-wrapped
+lines of the body are joined, and a commit message can be used as it is. This
+includes the bodies of the
+.B \-\-fill
+modes, which are corrected right after creation. A line stays by itself when the
+next word would have fit on the line above within 50 columns, or when the line
+above has more than 100. Code, tables, quotes, headings, HTML, link definitions,
+trailers and lines that start with a label stay too. End a line with two spaces
+or a backslash to keep its break.
 .TP
 .BI "\-B, \-\-base " branch
 Base branch. Defaults to the repository default branch.

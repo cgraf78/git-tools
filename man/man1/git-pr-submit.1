@@ -26,7 +26,10 @@ request description. For two or more commits, the Git editor is opened before
 any branch is changed. The buffer contains all full commit messages in
 chronological order. Its first edited line becomes the title and its remainder
 becomes the body. A failed editor, unchanged normalized content, or an empty
-title cancels without moving refs or creating a pull request.
+title cancels without moving refs or creating a pull request. Hard-wrapped lines
+of the body are joined, as
+.BR git-pr-open (1)
+describes.
 .PP
 Pull request creation delegates to
 .BR git-pr-open (1),

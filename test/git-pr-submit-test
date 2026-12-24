@@ -161,7 +161,7 @@ if [[ "$1 $2" == "pr create" ]]; then
     esac
     previous=$argument
   done
-  [[ -z "$body_file" ]] || cat "$body_file" >"${GH_LOG}.body"
+  [[ -z "$body_file" ]] || cat -- "$body_file" >"${GH_LOG}.body"
   head_ref=${head#*:}
   created_oid=$(git rev-parse HEAD)
   printf '11\tOPEN\tfalse\tCLEAN\t%s\t%s\t%s\texample/repo\tfalse\thttps://github.test/example/repo/pull/11\t%s\n' \
@@ -304,8 +304,8 @@ _write_command_stubs "$bin_dir"
 base_oid=$(git -C "$repo" rev-parse HEAD)
 printf 'change\n' >"$repo/change.txt"
 git -C "$repo" add change.txt
-git -C "$repo" commit -m "Fix typo" -m "Preserve the intended wording." \
-  >/dev/null
+git -C "$repo" commit -m "Fix typo" -m "Preserve the intended wording, which goes on over the usual width
+of a commit message." >/dev/null
 head_oid=$(git -C "$repo" rev-parse HEAD)
 short_oid=$(git -C "$repo" rev-parse --short=12 HEAD)
 feature_branch="pr/$short_oid"
@@ -329,8 +329,8 @@ _assert_eq "pushes the generated branch" "$head_oid" \
 _assert_contains "uses the commit subject as PR title" \
   "pr create --base main --head $feature_branch --title Fix typo" \
   "$(<"$log")"
-_assert_eq "uses the commit body as PR description" \
-  "Preserve the intended wording." \
+_assert_eq "uses the commit body as PR description, without its line wrap" \
+  "Preserve the intended wording, which goes on over the usual width of a commit message." \
   "$(cat "${log}.body" 2>/dev/null || true)"
 _assert_contains "queues squash auto-merge for the exact head" \
   "pr merge https://github.test/example/repo/pull/11 --auto --squash --match-head-commit $head_oid" \

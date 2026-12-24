@@ -190,6 +190,8 @@ gt_join_wrapped_lines() {
     function wrapped(above, below) {
       if (above ~ /(  |\\|<br ?\/?>)$/) return 0
       if (row(above) && row(below)) return 0
+      # Tags on lines of their own, such as images below each other.
+      if (above ~ />$/ && below ~ /^[ \t]*</) return 0
       # Perhaps the head of a table, which text above it would become part of.
       if (below ~ /[|]/) return 0
       # A commit trailer, or a mark that is no list to Markdown but one to people:
@@ -255,6 +257,12 @@ gt_join_wrapped_lines() {
         fence_indent = indent(line)
         if (item(line)) base = fence_indent + 2
         keep()
+        next
+      }
+      # Text that starts with a tag, but opens a <pre> or a comment further on.
+      if (mark ~ /^</ && !html(mark) && html_end(mark) != "") {
+        keep()
+        until = html_end(mark)
         next
       }
       if (html(mark)) {

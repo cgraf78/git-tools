@@ -1150,6 +1150,15 @@ $fences"
 done
 _joins "text that starts with a tag" "<b>Note:</b> $long
 goes on" "<b>Note:</b> $long goes on"
+_stays "preformatted text that starts after other text" "<b>Log:</b> <pre>
+$long
+$long
+
+$long
+$long
+</pre>"
+_stays "images below each other" "<img src=\"https://example.com/one.png\"> <img src=\"https://example.com/two.png\">
+<img src=\"https://example.com/three.png\"> <img src=\"https://example.com/four.png\">"
 _stays "a line that is nothing but a tag" "<custom-tag name=\"x\">
 $long
 $long"

@@ -528,12 +528,19 @@ _gt_pr_run_gh() {
   gh_pid=$!
   if [[ "$limit" =~ ^[1-9][0-9]*$ ]]; then
     (
-      # Keep the timer's sleep in its group. TERM to the whole group also
-      # wakes the shell waiting for that sleep, which the shell reaps.
-      # If the caller dies first, the watchdog still stops gh at its deadline.
+      # Keep the timer's sleep in its group. If the caller dies first, the
+      # watchdog still stops gh at its deadline.
+      # A fast gh ends while the sleep is being started, and that sleep can miss
+      # the TERM. Wait for it in the background, where TERM interrupts the
+      # wait, and KILL it; otherwise the caller waits for the whole limit.
+      # Until the sleep starts, `$!` is still the inherited gh, or in Bash 3.2
+      # this shell itself, which may then end the hard way.
       set +m
+      trap '[[ "$!" == "$gh_pid" ]] || { kill -KILL "$!"; wait "$!"; } 2>/dev/null
+        exit 0' TERM
+      sleep "$limit" &
+      wait "$!" || exit 0
       trap 'exit 0' TERM
-      sleep "$limit" || exit 0
       [[ ! -e "$dir/done" ]] && kill -0 -- "-$gh_pid" 2>/dev/null || exit 0
       : >"$dir/timed-out"
       kill -TERM -- "-$gh_pid" 2>/dev/null || exit 0

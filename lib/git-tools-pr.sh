@@ -74,6 +74,26 @@ gt_refuse_external_checkout() {
   esac
 }
 
+# @brief Refuse to land a stack from a checkout that gitTools.managedCheckout
+# names. Unlike a single landing, a stack cannot leave the checkout alone: it
+# restacks each child there. Requires lib/git-tools-base.sh.
+# @param $1 1 for a dry run, which reports the refusal it would make.
+gt_refuse_managed_checkout() {
+  local lead=refusing status=0
+
+  [[ "${1:-0}" != 1 ]] || lead="would refuse"
+  gt_current_checkout_is_managed || status=$?
+  case "$status" in
+    0)
+      gt_die "$lead to land a stack from $GT_WORKTREE_PATH:" \
+        "gitTools.managedCheckout leaves this checkout to its own tooling;" \
+        "land from a linked worktree (git worktree add) instead"
+      ;;
+    1) ;;
+    *) gt_die "could not inspect current checkout" ;;
+  esac
+}
+
 # @brief Test whether gh can sign in to the loaded repository's host.
 #
 # Ask about the account gh would use. The plain check also fails for a stale

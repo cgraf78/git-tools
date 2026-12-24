@@ -1285,6 +1285,38 @@ _assert_eq "dotfiles-style stack landing runs no stack tool" "" \
 _assert_eq "dotfiles-style stack landing leaves the checkout on its branch" \
   refs/heads/feature/b "$(git --git-dir="$dotfiles_gitdir" symbolic-ref HEAD)"
 
+# An ordinary clone that gitTools.managedCheckout names is live as well, so the
+# stack refuses there too, and runs from a linked worktree of the same clone.
+managed_repo=$(_tmpdir)
+managed_linked="$(_tmpdir)/linked"
+managed_log=$(_tmpdir)/stack.log
+_git_init "$managed_repo"
+for managed_branch in feature/a feature/b feature/c; do
+  git -C "$managed_repo" branch "$managed_branch"
+done
+managed_head=$(git -C "$managed_repo" symbolic-ref HEAD)
+git -C "$managed_repo" worktree add --quiet --detach "$managed_linked"
+git -C "$managed_repo" config gitTools.managedCheckout "$managed_repo"
+for managed_args in "" --dry-run; do
+  rc=0
+  result=$(cd "$managed_repo" && PATH="$bin_dir:$PATH" \
+    GIT_TOOLS_TOOL_DIR="$bin_dir" STACK_LOG="$managed_log" \
+    "$ROOT/bin/git-pr-land-stack" 1 $managed_args 2>&1) || rc=$?
+  _assert_eq "managed checkout: stack landing refuses ${managed_args:-real run}" \
+    "1" "$rc"
+  _assert_contains "managed checkout: stack landing explains ${managed_args:-real run}" \
+    "to land a stack from $managed_repo" "$result"
+done
+_assert_eq "managed checkout: no stack tool runs" "" \
+  "$(cat "$managed_log" 2>/dev/null)"
+_assert_eq "managed checkout: stays on its branch" "$managed_head" \
+  "$(git -C "$managed_repo" symbolic-ref HEAD)"
+result=$(cd "$managed_linked" && PATH="$bin_dir:$PATH" \
+  GIT_TOOLS_TOOL_DIR="$bin_dir" STACK_LOG="$managed_log" \
+  "$ROOT/bin/git-pr-land-stack" 1 --dry-run 2>&1) || true
+_assert_not_contains "managed checkout: its linked worktree may land a stack" \
+  "to land a stack from" "$result"
+
 # Each landing records its merge for pr-watch through the snapshot's own copy
 # of git pr-watch. This runs the real git pr-land and git pr-watch from the
 # stack's snapshot, with the discovery and restack stubs in their place.

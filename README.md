@@ -447,8 +447,9 @@ diagnostic says the PR already merged. The command refuses before merging when
 the worktree that would receive the base has local changes or an active
 operation, or when a rebase or bisect reserves the base. A base checked out in
 a main worktree whose files live outside its Git directory (such as a
-`core.worktree` dotfiles checkout) is never touched or inspected; it is
-reported with a `not updating` message. The command refuses to run, before
+`core.worktree` dotfiles checkout), or in one that `gitTools.managedCheckout`
+names, is never touched or inspected; it is reported with a `not updating`
+message, and the tool that manages it brings it up to date. The command refuses to run, before
 merging, in a main checkout that Git reaches only through
 `GIT_DIR`/`GIT_WORK_TREE` or `core.worktree` (a dotfiles checkout of `$HOME`,
 which a Git launcher may route any directory into): land from a linked worktree
@@ -625,11 +626,13 @@ says so whenever it updates a checkout other than the one it runs in:
   such as a dotfiles checkout of `$HOME`: cleanup never switches or merges
   there, even when it runs there, and plans the base like a linked worktree
   would. Branches already merged into its local base are still deleted.
+
 - If another worktree has the base checked out, the base is fast-forwarded
   there with `git merge --ff-only`. A worktree that has local changes or an
   active operation, cannot be inspected, or refuses the fast-forward (for
   example over an untracked file `status.showUntrackedFiles` hides) is left
   alone, and cleanup proves merges against the unchanged local base.
+
 - A main worktree whose files live outside its Git directory, such as a
   dotfiles checkout with `core.worktree` set or a bare repository used through
   `GIT_DIR` and `GIT_WORK_TREE`, is never updated from another checkout. Its
@@ -638,10 +641,28 @@ says so whenever it updates a checkout other than the one it runs in:
   repository counts as having its HEAD branch checked out when it has an
   index; remove a leftover index (for example from converting a clone to a
   bare repository) if no work tree uses it.
+
+- A main worktree that `gitTools.managedCheckout` names is never updated either,
+  by cleanup or by `git pr-land`, whichever checkout they run in. Set it for an ordinary clone whose
+  files are in use where they are, such as one a dotfiles manager links into
+  `$HOME`: moving it without that manager would show changed files before the
+  links of the new files they need. The value is an absolute path or a pattern
+  of one, may start with `~/`, and can be given more than once:
+
+  ```sh
+  git config --global --add gitTools.managedCheckout '~/.dotfiles-*'
+  ```
+
+  Both commands still run in such a checkout; they only leave its branch and
+  files where they are, and say so. `git pr-land-stack` has to restack in the
+  checkout it runs in, so it refuses to start there. Commands whose purpose is
+  to change the current checkout, such as `git pr-restack`, still do.
+
 - Otherwise a linked worktree advances only the base ref with a guarded
   `git update-ref`, and only by fast-forward. It never switches to the base, so
   it never releases its own branch for deletion or locks the main worktree out
   of the base.
+
 - If a rebase or bisect reserves the base, a linked worktree leaves the base
   alone, and from the main worktree `git switch` refuses it. A linked worktree
   also leaves the base alone when worktrees cannot be inspected, for example a

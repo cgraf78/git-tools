@@ -765,6 +765,59 @@ gt_current_checkout_is_external() {
   ! _gt_work_tree_reaches_git_dir "$GT_WORKTREE_PATH" "$git_dir"
 }
 
+# @brief Succeed when configuration leaves a main worktree to other tooling.
+# @param $1 Path of the main worktree.
+#
+# An ordinary clone can also be live: a dotfiles manager may link its files
+# into $HOME, and must then create the links of new files whenever it moves the
+# checkout. Nothing in such a clone shows that, so its owner names it in
+# gitTools.managedCheckout, as an absolute path or a pattern of one.
+# Returns 1 for any other checkout and 2, after a diagnostic, when the
+# configuration cannot be used, so that callers stop before they merge.
+_gt_checkout_is_managed() {
+  local top="$1" patterns pattern candidate status=0
+
+  patterns=$(git config --type=path --get-all gitTools.managedCheckout) ||
+    status=$?
+  case "$status" in
+    0) ;;
+    1) return 1 ;;
+    *)
+      printf 'git: could not read gitTools.managedCheckout\n' >&2
+      return 2
+      ;;
+  esac
+  # Without field separators, an unquoted pattern expands to the paths it
+  # matches and is not split at its own spaces.
+  local IFS=
+  while read -r pattern; do
+    if [[ "$pattern" != /* ]]; then
+      printf 'git: gitTools.managedCheckout is not an absolute path: %s\n' \
+        "$pattern" >&2
+      return 2
+    fi
+    # The value itself comes first, for a path that has pattern characters.
+    # shellcheck disable=SC2086 # the pattern is meant to expand
+    for candidate in "$pattern" $pattern; do
+      [[ ! "$candidate" -ef "$top" ]] || return 0
+    done
+  done <<<"$patterns"
+  return 1
+}
+
+# @brief Succeed when the invoking checkout is a main worktree that
+# gitTools.managedCheckout names. Sets GT_WORKTREE_PATH to its work tree.
+# Returns 1 for any other checkout and 2 when that cannot be told.
+gt_current_checkout_is_managed() {
+  local common_dir git_dir
+
+  gt_find_current_worktree || return 2
+  git_dir=$(git rev-parse --git-dir) || return 2
+  common_dir=$(git rev-parse --git-common-dir) || return 2
+  [[ "$git_dir" -ef "$common_dir" ]] || return 1
+  _gt_checkout_is_managed "$GT_WORKTREE_PATH"
+}
+
 # @brief Materialize Git's NUL-delimited worktree inventory and check its
 # producer status. Reading process substitution directly hides producer
 # failures from the consuming loop.
@@ -843,7 +896,8 @@ gt_find_main_worktree() {
 # base. A main worktree whose files live outside its Git directory (a
 # `core.worktree` or separate-Git-directory checkout, or a bare repository used
 # through an external work tree) is left to the tooling that manages it, which
-# may validate, back up, or normalize what it checks out.
+# may validate, back up, or normalize what it checks out. So is a main worktree
+# that gitTools.managedCheckout names (see _gt_checkout_is_managed).
 #
 # Facts about the invoking checkout come from HEAD and the Git directories, not
 # from `git worktree list` paths, which name such main worktrees by their Git
@@ -851,8 +905,8 @@ gt_find_main_worktree() {
 #
 # The invoking checkout is held to the same rule: when it is a main worktree
 # that Git reaches only through GIT_DIR/GIT_WORK_TREE or `core.worktree` (see
-# gt_current_checkout_is_external), it is never switched or merged into, and
-# is planned like a linked worktree.
+# gt_current_checkout_is_external) or a managed one, it is never switched or
+# merged into, and is planned like a linked worktree.
 #
 # Sets GT_BASE_SYNC_MAY_SWITCH to 1 when the invoking checkout is a main
 # worktree that may take the base over, and GT_BASE_SYNC_ACTION to one of:
@@ -860,7 +914,8 @@ gt_find_main_worktree() {
 #   switch    the invoking main worktree may check the base out
 #   worktree  ordinary worktree GT_BASE_SYNC_PATH has the base checked out
 #   external  main worktree GT_BASE_SYNC_PATH, whose files live outside its Git
-#             directory, has the base checked out; GT_BASE_SYNC_REASON is
+#             directory or which is managed, has the base checked out;
+#             GT_BASE_SYNC_REASON is
 #             index when that is inferred from a bare repository's index,
 #             current when it is the invoking checkout, and unlocated when
 #             GT_BASE_SYNC_PATH is its Git directory because its work tree
@@ -872,7 +927,7 @@ gt_find_main_worktree() {
 # shellcheck disable=SC2034 # results are consumed by base-updating commands
 gt_plan_base_sync() {
   local base="$1" scan_main="${2:-0}" common_dir field git_dir head index=0
-  local head_status=0 main_bare=0 main_path="" path="" target="" top
+  local head_status=0 main_bare=0 main_path="" managed=0 path="" target="" top
 
   GT_BASE_SYNC_ACTION=""
   GT_BASE_SYNC_PATH=""
@@ -888,7 +943,10 @@ gt_plan_base_sync() {
   common_dir=$(git rev-parse --git-common-dir) || return 1
   if [[ "$git_dir" -ef "$common_dir" ]]; then
     gt_find_current_worktree || return 1
-    if _gt_work_tree_reaches_git_dir "$GT_WORKTREE_PATH" "$git_dir"; then
+    _gt_checkout_is_managed "$GT_WORKTREE_PATH" || managed=$?
+    [[ "$managed" != 2 ]] || return 1
+    if [[ "$managed" == 1 ]] &&
+      _gt_work_tree_reaches_git_dir "$GT_WORKTREE_PATH" "$git_dir"; then
       GT_BASE_SYNC_MAY_SWITCH=1
     elif [[ "$head" == "refs/heads/$base" ]]; then
       GT_BASE_SYNC_ACTION=external
@@ -940,7 +998,14 @@ gt_plan_base_sync() {
     fi
     if [[ "$target/.git" -ef "$common_dir" ]] &&
       [[ -z "$top" || "$top" -ef "$target" ]]; then
-      return 0
+      managed=0
+      _gt_checkout_is_managed "$target" || managed=$?
+      case "$managed" in
+        0) ;;
+        1) return 0 ;;
+        *) return 1 ;;
+      esac
+      top=$target
     fi
     GT_BASE_SYNC_ACTION=external
     if [[ -n "$top" ]]; then

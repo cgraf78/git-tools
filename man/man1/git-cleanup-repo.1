@@ -62,7 +62,13 @@ holds when cleanup runs in a main checkout that Git reaches only through
 or
 .BR core.worktree :
 it is never switched or merged into, and is planned like a linked worktree;
-branches already merged into its local base are still deleted. Otherwise
+branches already merged into its local base are still deleted. A main worktree
+that the
+.B gitTools.managedCheckout
+configuration names is left alone in the same way, whichever checkout cleanup
+runs in. Its values are absolute paths or patterns of them, may start with
+.BR ~/ ,
+and suit an ordinary clone whose files other tooling links into use. Otherwise
 the main worktree switches to the base. A linked worktree never switches to
 the base; it advances only the base ref with an expected-old-value
 .BR "git update\-ref" ,

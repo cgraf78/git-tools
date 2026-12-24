@@ -49,6 +49,96 @@ _assert_eq "external main checkout stays clean" "" \
 _assert_eq "external main checkout leaves the linked worktree on its branch" \
   feature "$(git -C "$df_linked" branch --show-current)"
 
+# An ordinary clone that gitTools.managedCheckout names is live as well: its
+# manager must link new files when it moves the checkout. Landing leaves it
+# alone from a linked worktree and from the checkout itself, still retires the
+# PR head, and finds it through a pattern, a space, and a symlink.
+# Sets mc_root, mc_main, mc_linked, mc_old, and mc_new.
+_managed_fixture() {
+  local remote
+
+  mc_root=$(_canonical_path "$(_tmpdir)")
+  remote=$(_tmpdir)
+  mc_main="$mc_root/live two"
+  mc_linked="$mc_root/linked"
+  mkdir "$mc_main"
+  _init_repo "$mc_main" "$remote"
+  git -C "$mc_main" switch --quiet main
+  git -C "$mc_main" worktree add --quiet "$mc_linked" feature
+  mc_old=$(git -C "$mc_main" rev-parse refs/heads/main)
+  mc_new=$(_advance_remote_main "$remote")
+  ln -s "$mc_root" "$mc_root/alias"
+}
+
+for mc_case in linked main dirty pattern alias literal unnamed; do
+  _managed_fixture
+  mc_log=$(_tmpdir)/gh.log
+  mc_from=$mc_main
+  mc_value="$mc_root/live two"
+  mc_status=""
+  case "$mc_case" in
+    linked) mc_from=$mc_linked ;;
+    dirty)
+      mc_from=$mc_linked
+      printf 'local edit\n' >"$mc_main/note.txt"
+      mc_status="?? note.txt"
+      ;;
+    pattern) mc_value="$mc_root/li?e*" ;;
+    alias) mc_value="$mc_root/alias/live two" ;;
+    literal)
+      # A path that is itself a pattern, beside another one that it matches.
+      git -C "$mc_main" worktree remove "$mc_linked"
+      mv "$mc_main" "$mc_root/[live]"
+      mkdir "$mc_root/l"
+      mc_main="$mc_root/[live]"
+      git -C "$mc_main" worktree add --quiet "$mc_linked" feature
+      mc_from=$mc_main
+      mc_value=$mc_main
+      ;;
+    unnamed) mc_value="$mc_root/live" ;;
+  esac
+  git config --global --add gitTools.managedCheckout "$mc_root/other"
+  git config --global --add gitTools.managedCheckout "$mc_value"
+  mc_rc=0
+  result=$(GH_LOG="$mc_log" PATH="$bin_dir:$PATH" _pr_land "$mc_from" 4 2>&1) ||
+    mc_rc=$?
+  git config --global --unset-all gitTools.managedCheckout
+  _assert_eq "managed checkout ($mc_case): landing succeeds" 0 "$mc_rc"
+  if [[ "$mc_case" == unnamed ]]; then
+    _assert_eq "a checkout that no value names is still updated" "$mc_new" \
+      "$(git -C "$mc_main" rev-parse HEAD)"
+    continue
+  fi
+  _assert_contains "managed checkout ($mc_case): is reported" \
+    "not updating main in $mc_main; update that checkout with its own tooling" \
+    "$result"
+  _assert_eq "managed checkout ($mc_case): stays on its commit" "$mc_old" \
+    "$(git -C "$mc_main" rev-parse HEAD)"
+  _assert_eq "managed checkout ($mc_case): stays on its branch" main \
+    "$(git -C "$mc_main" branch --show-current)"
+  _assert_eq "managed checkout ($mc_case): keeps its files" "$mc_status" \
+    "$(git -C "$mc_main" status --porcelain)"
+  if [[ "$mc_from" == "$mc_main" ]]; then
+    _assert_contains "managed checkout ($mc_case): the PR head is retired" \
+      "removed worktree $mc_linked" "$result"
+  fi
+done
+
+# A value that cannot name a checkout stops the command before the merge: going
+# on would move a checkout that its owner meant to protect.
+_managed_fixture
+mc_log=$(_tmpdir)/gh.log
+git config --global gitTools.managedCheckout "live two"
+mc_rc=0
+result=$(GH_LOG="$mc_log" PATH="$bin_dir:$PATH" _pr_land "$mc_linked" 4 2>&1) ||
+  mc_rc=$?
+git config --global --unset-all gitTools.managedCheckout
+_assert_eq "relative managed checkout: landing is refused" 1 "$mc_rc"
+_assert_contains "relative managed checkout: is named" \
+  "gitTools.managedCheckout is not an absolute path: live two" "$result"
+_assert_eq "relative managed checkout: nothing is merged" "" \
+  "$(cat "$mc_log" 2>/dev/null)"
+
 # Print every file under a directory with its checksum.
 _tree_fingerprint() {
   find "$1" -type f -exec cksum {} + | LC_ALL=C sort

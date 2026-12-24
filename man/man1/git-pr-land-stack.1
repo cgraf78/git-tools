@@ -20,7 +20,10 @@ is not ready, or when run in a checkout that
 refuses to land from (a main checkout that Git reaches only through
 .BR GIT_DIR / GIT_WORK_TREE
 or
-.BR core.worktree ).
+.BR core.worktree )
+or that the
+.B gitTools.managedCheckout
+configuration names.
 As each parent lands, the next child is restacked onto the root
 base branch before it is landed.
 .PP

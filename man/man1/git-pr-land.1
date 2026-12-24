@@ -114,7 +114,11 @@ has local changes or an active operation, or when a rebase or bisect reserves
 the base. A base checked out in a main worktree whose files live outside its
 Git directory (such as a
 .B core.worktree
-checkout) is never touched or inspected and is reported instead.
+checkout), or in one that the
+.B gitTools.managedCheckout
+configuration names (see
+.BR git\-cleanup\-repo (1)),
+is never touched or inspected and is reported instead.
 .PP
 The command refuses to run, before merging, in a main checkout that Git
 reaches only through

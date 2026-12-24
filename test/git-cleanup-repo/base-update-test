@@ -751,6 +751,38 @@ _assert_contains "external main work tree skip judges merges by the old base" \
 _assert_contains "external main work tree skip is in the summary" \
   "main not updated (its checkout is left to its own tooling)" "$result"
 
+# An ordinary clone that gitTools.managedCheckout names is left alone too, from
+# a linked worktree, from the checkout itself, and while it is on another branch.
+for mc_case in linked main other-branch; do
+  mc_root=$(_merged_feature_repo)
+  mc_linked="$(_tmpdir)/linked"
+  git -C "$mc_root" worktree add --quiet "$mc_linked" feat
+  mc_from=$mc_root
+  case "$mc_case" in
+    linked) mc_from=$mc_linked ;;
+    other-branch) git -C "$mc_root" switch --quiet -c elsewhere ;;
+  esac
+  mc_head=$(git -C "$mc_root" symbolic-ref HEAD)
+  mc_old=$(git -C "$mc_root" rev-parse HEAD)
+  mc_updater=$(_tmpdir)
+  git clone --quiet "$(git -C "$mc_root" config remote.origin.url)" "$mc_updater"
+  _commit_file "$mc_updater" newer.txt newer "newer base"
+  git -C "$mc_updater" push --quiet origin main
+  mc_rc=0
+  result=$(git -C "$mc_from" -c "gitTools.managedCheckout=$mc_root" \
+    cleanup-repo 2>&1) || mc_rc=$?
+  _assert_eq "managed checkout ($mc_case): cleanup succeeds" 0 "$mc_rc"
+  _assert_eq "managed checkout ($mc_case): stays on its commit" "$mc_old" \
+    "$(git -C "$mc_root" rev-parse HEAD)"
+  _assert_eq "managed checkout ($mc_case): stays on its branch" "$mc_head" \
+    "$(git -C "$mc_root" symbolic-ref HEAD)"
+  _assert_eq "managed checkout ($mc_case): stays clean" "" \
+    "$(git -C "$mc_root" status --porcelain)"
+  [[ "$mc_case" == other-branch ]] ||
+    _assert_contains "managed checkout ($mc_case): is reported" \
+      "update that checkout with its own tooling" "$result"
+done
+
 # A Git directory named `.git` can still point `core.worktree` elsewhere. Its
 # checkout lives in that other directory, so it is external as well.
 dg_repo=$(_merged_feature_repo)

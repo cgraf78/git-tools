@@ -442,6 +442,44 @@ else
   _fail "the watchdog cut the cold identity lookup off"
 fi
 
+# A fast answer stops the watchdog while it starts its timer, and a process
+# that is just being started can miss TERM. A timer that ignores TERM stands
+# for that moment: the watcher must not wait for the rest of the limit.
+_scenario
+_serve 1 "$(_response "$(_green_pr 12)")"
+cat >"$FAKE_GH_DIR/sleep" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == 240 ]]; then
+  trap '' TERM
+  printf '%s\n' "$$" >>"$FAKE_GH_DIR/timers"
+fi
+exec "$FAKE_WATCH_REAL_SLEEP" "$@"
+EOF
+# The first answer waits until its timer ignores TERM.
+cat >"$FAKE_GH_DIR/gh" <<'EOF'
+#!/usr/bin/env bash
+deadline=$((SECONDS + 60))
+while [[ ! -s "$FAKE_GH_DIR/timers" ]] && ((SECONDS < deadline)); do "$FAKE_WATCH_REAL_SLEEP" 0.05; done
+exec "$FAKE_WATCH_REAL_GH" "$@"
+EOF
+chmod +x "$FAKE_GH_DIR/sleep" "$FAKE_GH_DIR/gh"
+_started=$SECONDS
+out=$(XDG_CACHE_HOME="$FAKE_GH_DIR/cache" GIT_TOOLS_TEST_PR_WATCH_CALL_TIMEOUT=240 \
+  FAKE_WATCH_REAL_SLEEP="$(type -P sleep)" FAKE_WATCH_REAL_GH="$(PATH="$bin_dir:$PATH" type -P gh)" PATH="$FAKE_GH_DIR:$bin_dir:$PATH" \
+  git -C "$repo" pr-watch --wait 12 2>/dev/null)
+status=$?
+_assert_eq "a timer that misses its stop signal does not change the result" 0 "$status"
+if ((SECONDS - _started < 240)); then
+  _pass "a timer that misses its stop signal does not hold up the watcher"
+else
+  _fail "a timer that misses its stop signal does not hold up the watcher"
+fi
+_left=""
+while read -r pid; do
+  ! kill -0 "$pid" 2>/dev/null || _left="$_left $pid"
+done < <(cat "$FAKE_GH_DIR/timers" 2>/dev/null)
+_assert_eq "the watcher leaves no timer behind" "" "$_left"
+
 # A leader may exit on TERM while a descendant in its group ignores TERM.
 # The watchdog needs to finish escalation even after wait reaps that leader.
 _scenario

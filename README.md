@@ -205,6 +205,10 @@ git pr-open --title "Add thing" --draft
 git pr-open --fill --dry-run
 ```
 
+Hard-wrapped lines of the body are joined, because GitHub shows every newline
+in a pull request as a line break. So a commit message wrapped at 72 columns
+can be the body as it is. Code, tables, quotes and hard breaks stay.
+
 The command refuses dirty worktrees, refuses to open from the base branch, and
 rejects a stale local base branch when it differs from the exact remote base
 OID. Pull request creation and structured default-branch discovery are pinned

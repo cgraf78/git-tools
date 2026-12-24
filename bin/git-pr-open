@@ -32,6 +32,10 @@ Push the current branch with upstream tracking and create a GitHub pull request
 without interactive prompts. GitHub creation is pinned to the repository and
 host derived from the current checkout.
 
+Hard-wrapped lines of the body are joined, because GitHub shows every newline
+as a line break. A commit message can therefore be used as it is. End a line
+with two spaces or a backslash to keep its break.
+
 Options:
   -t, --title <title>       Pull request title.
   -b, --body <body>         Pull request body.
@@ -347,10 +351,22 @@ if [[ -n "$_fill" ]]; then
   _create_args+=("$_fill")
 else
   _create_args+=(--title "$_title")
-  if [[ -n "$_body_file" ]]; then
+  # Read the file once: it can be a pipe. gh reports one that cannot be read,
+  # except standard input, which it gets from here.
+  if [[ -n "$_body_file" ]] &&
+    ! _body=$(cat -- "$_body_file" 2>/dev/null); then
+    [[ "$_body_file" != - ]] ||
+      gt_die "could not read the body from standard input"
     _create_args+=(--body-file "$_body_file")
   else
-    _create_args+=(--body "$_body")
+    gt_pr_body "$_body"
+    _body=$REPLY
+    if [[ "$_dry_run" == 1 ]]; then
+      _create_args+=(--body "$_body")
+    else
+      # A long text does not fit in one argument.
+      _create_args+=(--body-file -)
+    fi
   fi
 fi
 
@@ -366,7 +382,7 @@ else
     "$GT_REMOTE_REF_OID" == "$_feature_oid" ]] ||
     gt_die "feature remote head changed before pull request creation"
 
-  _created_url=$(gt_gh_pr "${_create_args[@]}") ||
+  _created_url=$(gt_gh_pr "${_create_args[@]}" <<<"$_body") ||
     gt_die "could not create pull request"
   gt_validate_pr_url_repository "$_created_url" ||
     gt_die "created pull request belongs to a different repository"
@@ -389,5 +405,17 @@ else
     gt_die "pull request was created but expected topology is invalid: $_created_url"
   gt_pr_record_matches_topology "$_created_record" "$_created_topology" ||
     gt_die "pull request was created but does not match the requested topology: $_created_url"
+  # gh composes a filled body itself, so only the result can be repaired. The
+  # pull request exists and is right apart from its line breaks: never fail.
+  if [[ -n "$_fill" ]]; then
+    if ! _body=$(gt_gh_pr view "$_created_url" --json body --jq .body); then
+      gt_say "could not check the line breaks of the description"
+    else
+      gt_pr_body "$_body"
+      [[ "$REPLY" == "$_body" ]] ||
+        gt_gh_pr edit "$_created_url" --body-file - <<<"$REPLY" >/dev/null ||
+        gt_say "could not join the wrapped lines of the description"
+    fi
+  fi
   printf '%s\n' "$_created_url"
 fi

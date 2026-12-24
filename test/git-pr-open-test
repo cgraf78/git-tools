@@ -137,6 +137,7 @@ if [[ "$1 $2" == "repo view" ]]; then
 fi
 
 if [[ "$1 $2" == "pr create" ]]; then
+  [[ "$*" != *"--body-file -"* ]] || cat >"${GH_LOG}.body"
   base=""
   head=""
   previous=""
@@ -169,6 +170,18 @@ if [[ "$1 $2" == "pr create" ]]; then
     >"${GH_LOG}.created"
   printf 'https://github.test/example/repo/pull/11\n'
   exit 0
+fi
+
+if [[ "$1 $2" == "pr view" && "$*" == *"--json body"* ]]; then
+  [[ -n "${GH_FILLED_BODY:-}" ]] || exit 1
+  printf '%s\n' "$GH_FILLED_BODY"
+  exit 0
+fi
+
+if [[ "$1 $2" == "pr edit" ]]; then
+  cat >"${GH_LOG}.body"
+  printf 'edited\n'
+  exit "${GH_EDIT_STATUS:-0}"
 fi
 
 if [[ "$1 $2" == "pr view" && -e "${GH_LOG}.created" ]]; then
@@ -276,7 +289,8 @@ result=$(cd "$repo" && GH_REPO=foreign.test/foreign/repo GH_HOST=foreign.test \
   --title "Open PR" --body "Body" 2>&1)
 _assert_contains "creates PR" "https://github.test/example/repo/pull/11" "$result"
 _assert_contains "passes base and head" "pr create --base main --head feature/open" "$(<"$log")"
-_assert_contains "passes title and body" "--title Open PR --body Body" "$(<"$log")"
+_assert_contains "passes the title" "--title Open PR" "$(<"$log")"
+_assert_eq "passes the body" "Body" "$(<"$log.body")"
 _assert_contains "create is pinned to the checkout repository" \
   "repo=github.test/example/repo host=github.test pr create" "$(<"$log")"
 _assert_line "default branch query has a complete pinned argv contract" \
@@ -777,7 +791,425 @@ printf 'from file\n' >"$body_file"
 : >"$log"
 result=$(cd "$repo" && PATH="$bin_dir:$PATH" "$ROOT/bin/git-pr-open" \
   --title "Body File" --body-file "$body_file" 2>&1)
-_assert_contains "passes body file" "--body-file $body_file" "$(<"$log")"
+_assert_eq "passes the text of a body file" "from file" "$(<"$log.body")"
+
+result=$(cd "$repo" && PATH="$bin_dir:$PATH" "$ROOT/bin/git-pr-open" --dry-run \
+  --title "No File" --body-file "$body_file.missing" 2>&1)
+_assert_contains "leaves an unreadable body file to gh" "--body-file $body_file.missing" "$result"
+
+wrapped='Summary:
+- the first line of this item goes on until it is close to the width
+  of a commit message, and then on the next line'
+joined='Summary:
+- the first line of this item goes on until it is close to the width of a commit message, and then on the next line'
+
+: >"$log"
+result=$(cd "$repo" && PATH="$bin_dir:$PATH" "$ROOT/bin/git-pr-open" \
+  --title Wrapped --body "$wrapped" 2>&1)
+_assert_eq "joins wrapped lines of a body" "$joined" "$(<"$log.body")"
+
+result=$(cd "$repo" && PATH="$bin_dir:$PATH" "$ROOT/bin/git-pr-open" --dry-run \
+  --title Wrapped --body-file - <<<"$wrapped" 2>&1)
+_assert_contains "a dry run shows the joined text" "of a commit message, and" "$result"
+
+: >"$log"
+result=$(cd "$repo" && PATH="$bin_dir:$PATH" "$ROOT/bin/git-pr-open" \
+  --title Wrapped --body-file <(printf '%s\n' "$wrapped") 2>&1)
+_assert_eq "joins wrapped lines of a piped body file" "$joined" "$(<"$log.body")"
+
+result=$(cd "$repo" && PATH="$bin_dir:$PATH" "$ROOT/bin/git-pr-open" \
+  --title Stdin --body-file - <<<"$wrapped" 2>&1)
+_assert_eq "joins wrapped lines of standard input" "$joined" "$(<"$log.body")"
+
+# A directory can be opened, but not read.
+: >"$log"
+status=0
+result=$(cd "$repo" && PATH="$bin_dir:$PATH" "$ROOT/bin/git-pr-open" \
+  --title Unreadable --body-file - <"$bin_dir" 2>&1) || status=$?
+_assert_eq "fails when standard input cannot be read" 1 "$status"
+_assert_contains "names the standard input it cannot read" "standard input" "$result"
+[[ "$(<"$log")" != *"pr create"* ]] ||
+  _fail "creates no pull request without its body"
+
+# Linux allows 128 KiB in one argument, GitHub 65,536 characters of any size.
+printf '%0150000d\n' 0 >"$body_file"
+status=0
+result=$(cd "$repo" && PATH="$bin_dir:$PATH" "$ROOT/bin/git-pr-open" \
+  --title Long --body-file "$body_file" 2>&1) || status=$?
+_assert_eq "accepts a body that is longer than an argument can be" 0 "$status"
+_assert_eq "passes all of a long body" 150001 "$(wc -c <"$log.body" | tr -d ' ')"
+
+# How the text looks is no reason to fail.
+mkdir "$bin_dir/no-awk"
+printf '#!/bin/sh\nexit 1\n' >"$bin_dir/no-awk/awk"
+chmod +x "$bin_dir/no-awk/awk"
+_assert_eq "keeps the text when awk fails" "$wrapped" "$(PATH="$bin_dir/no-awk:$PATH" \
+  bash -c '. "$1" && gt_pr_body "$2" && printf "%s\n" "$REPLY"' _ \
+  "$ROOT/lib/git-tools-pr.sh" "$wrapped")"
+
+: >"$log"
+result=$(cd "$repo" && GH_FILLED_BODY=$wrapped PATH="$bin_dir:$PATH" \
+  "$ROOT/bin/git-pr-open" --fill 2>&1)
+_assert_contains "corrects the description that gh took from a commit" \
+  "pr edit https://github.test/example/repo/pull/11" "$(<"$log")"
+_assert_eq "joins wrapped lines that gh took from a commit" "$joined" "$(<"$log.body")"
+_assert_eq "prints only the URL after a correction" \
+  "https://github.test/example/repo/pull/11" "$(tail -n 1 <<<"$result")"
+[[ "$result" != *edited* ]] || _fail "hides what the correction prints"
+
+: >"$log"
+result=$(cd "$repo" && GH_FILLED_BODY=$joined PATH="$bin_dir:$PATH" \
+  "$ROOT/bin/git-pr-open" --fill 2>&1)
+if [[ "$(<"$log")" == *"pr edit"* ]]; then
+  _fail "leaves a filled body without wrapped lines"
+else
+  _pass "leaves a filled body without wrapped lines"
+fi
+
+for broken in "view" "edit"; do
+  filled=$wrapped
+  [[ "$broken" == edit ]] || filled=''
+  status=0
+  result=$(cd "$repo" && GH_FILLED_BODY=$filled GH_EDIT_STATUS=1 PATH="$bin_dir:$PATH" \
+    "$ROOT/bin/git-pr-open" --fill 2>&1) || status=$?
+  _assert_eq "a failed $broken of a filled body keeps the pull request" 0 "$status"
+  _assert_contains "a failed $broken of a filled body is reported" "the description" "$result"
+  _assert_contains "a failed $broken of a filled body still prints the URL" \
+    "https://github.test/example/repo/pull/11" "$result"
+done
+
+echo "=== wrapped lines ==="
+
+# _joins NAME INPUT EXPECTED: what gt_join_wrapped_lines makes of INPUT.
+_joins() {
+  _assert_eq "$1" "$3" "$(printf '%s\n' "$2" |
+    bash -c '. "$1" && gt_join_wrapped_lines' _ "$ROOT/lib/git-tools-pr.sh")"
+}
+# _stays NAME INPUT: INPUT comes out as it went in.
+_stays() { _joins "$1" "$2" "$2"; }
+
+long='a line of prose that is long enough to have been wrapped at a width'
+_joins "a paragraph" "$long
+and goes on
+$long" "$long and goes on
+$long"
+_joins "a line that ends a sentence near the width" "$long.
+The next sentence" "$long. The next sentence"
+_joins "several items and their own continuations" "- $long
+  goes on
+- $long
+  goes on
+
+  $long
+  too" "- $long goes on
+- $long goes on
+
+  $long too"
+_joins "a numbered item" "1. $long
+   goes on" "1. $long goes on"
+_joins "an item written without indentation" "- $long
+goes on" "- $long goes on"
+_joins "a paragraph after a list" "- item
+
+$long
+goes on" "- item
+
+$long goes on"
+_joins "CRLF lines" "$long"$'\r'"
+goes on"$'\r' "$long goes on"$'\r'
+_stays "short lines" 'Summary:
+What changed and why
+in a few words'
+_stays "a hard break" "$long  
+stays
+
+$long\\
+stays
+
+$long<br>
+stays"
+for fence in '```' '~~~' '````'; do
+  _stays "code between $fence" "$fence sh
+$long
+$long
+$fence"
+done
+_stays "a shorter fence inside a longer one" "\`\`\`\`
+\`\`\`
+$long
+$long
+\`\`\`
+$long
+$long
+\`\`\`\`"
+_joins "text after code" "\`\`\`
+$long
+$long
+\`\`\`
+$long
+goes on" "\`\`\`
+$long
+$long
+\`\`\`
+$long goes on"
+_stays "indented code" "Text
+
+    $long
+    $long
+
+    $long
+    $long"
+_stays "indented code in an item" "- item
+
+      $long
+      $long"
+_stays "a table" "| $long | b |
+| --- | --- |
+| $long | c |
+| $long | d |"
+_stays "a table without outer bars" "$long | b
+--- | ---
+$long | c
+$long | d"
+_stays "a quote" "> $long
+> goes on"
+_stays "headings" "# $long
+$long
+
+$long
+==="
+_stays "a comment" "<!-- $long
+$long
+
+$long
+$long -->"
+_joins "text after a comment" "<!-- note -->
+$long
+goes on" "<!-- note -->
+$long goes on"
+_stays "HTML" "<details>
+$long
+$long
+</details>"
+_stays "preformatted HTML with a blank line" "<pre>
+$long
+
+$long
+$long
+</pre>"
+_stays "link definitions" "[one]: https://example.com/$long
+[two]: https://example.com/$long"
+_stays "trailers" "Co-authored-by: Somebody With A Long Name <somebody@example.com>
+Co-authored-by: Somebody With Another Name <another@example.com>"
+_stays "trailers right after text" "$long
+Signed-off-by: Somebody <somebody@example.com>"
+_stays "addresses on lines of their own" "https://example.com/a/long/path/that/fills/the/line/on/its/own
+https://example.com/a/long/path/that/fills/the/line/on/its/own"
+_stays "code in a fence on the line of an item" "- \`\`\`
+  git log --oneline --decorate --graph --all --since=yesterday
+  git status
+  \`\`\`
+
+1. \`\`\`sh
+   git log --oneline --decorate --graph --all --since=yesterday
+   git status
+   \`\`\`"
+_joins "text after a fence in an item" "- \`\`\`
+  $long
+  $long
+  \`\`\`
+- $long
+  goes on" "- \`\`\`
+  $long
+  $long
+  \`\`\`
+- $long goes on"
+_stays "a fence closed only by a line of its own marks" "\`\`\`
+\`\`\` not the end
+\`\`\`~
+$long
+$long
+\`\`\`"
+_joins "inline code at the start of a line" "\`\`\`x\`\`\` $long
+goes on" "\`\`\`x\`\`\` $long goes on"
+_stays "a table without bars and spaces around it" "$long|b
+-|-
+$long|c
+$long|d"
+_stays "a setext underline of one character" "$long
+="
+_stays "a rule" "$long
+***
+$long"
+_stays "indented code after a heading" "# Heading
+    $long
+    $long"
+_stays "indented code at the start" "    $long
+    $long"
+_stays "indented code that looks like a list" "Text
+
+    - $long
+      $long
+    1. $long
+      $long"
+_stays "indented code after an item's marker" "-     $long
+      $long"
+_stays "indented code after a list and a fence" "- item
+
+\`\`\`
+code
+\`\`\`
+
+    $long
+    $long"
+_joins "text after indented code" "Text
+
+    $long
+    $long
+
+$long
+goes on" "Text
+
+    $long
+    $long
+
+$long goes on"
+_joins "text and code in an item with a wide marker" "10. $long
+    goes on
+
+    $long
+    goes on
+
+        $long
+        $long" "10. $long goes on
+
+    $long goes on
+
+        $long
+        $long"
+_joins "items with other markers" "1) $long
+   goes on
+* $long
+  goes on
++ $long
+  goes on" "1) $long goes on
+* $long goes on
++ $long goes on"
+_stays "preformatted text inside other HTML" "<details><summary>Log</summary>
+<PRE>
+$long
+
+$long
+$long
+</PRE>
+</details>"
+_joins "a line that starts with an address or a placeholder" "$long
+<https://example.com> and
+<name> too" "$long <https://example.com> and
+<name> too"
+_stays "titles of what follows" "- **${long}**
+  $long"
+_stays "labelled lines" "**Problem:** $long
+**Fix:** $long
+Closes example/repository-with-a-long-name-that-fills-the-line#1
+Closes example/repository-with-a-long-name-that-fills-the-line#2"
+_stays "lists that only people see" "• $long
+• $long
+(1) $long
+(2) $long
+a) $long
+b) $long
+✅ $long
+✅ $long"
+_stays "long lines that end on purpose" "$long, $long
+$long, $long"
+_joins "a line just short enough to be a wrapped one" "12345678901234567890123456789 12345678901234 67890
+x" "12345678901234567890123456789 12345678901234 67890 x"
+_stays "a line that had room for the next word" "12345678901234567890123456789 12345678901234 678
+x"
+_joins "white space at the end of a wrapped line" "$long 
+goes on" "$long goes on"
+
+# A blank line in the code, and a second block, show whether the first fence was seen.
+fences="\`\`\`sh
+git fetch
+
+$long
+$long
+\`\`\`
+
+Text
+
+\`\`\`
+$long
+$long
+\`\`\`"
+for above in '<b>Usage:</b>' '<kbd>x</kbd> starts it' $'a | b\n--- | ---\nc | d'; do
+  _stays "code right after ${above%%$'\n'*}" "$above
+$fences"
+done
+_joins "text that starts with a tag" "<b>Note:</b> $long
+goes on" "<b>Note:</b> $long goes on"
+_stays "preformatted text that starts after other text" "<b>Log:</b> <pre>
+$long
+$long
+
+$long
+$long
+</pre>"
+_stays "images below each other" "<img src=\"https://example.com/one.png\"> <img src=\"https://example.com/two.png\">
+<img src=\"https://example.com/three.png\"> <img src=\"https://example.com/four.png\">"
+_stays "a line that is nothing but a tag" "<custom-tag name=\"x\">
+$long
+$long"
+_stays "text above a table without outer bars" "$long
+Name | Value
+--- | ---
+a | b"
+_stays "table rows without any bar" "a | b
+--- | ---
+$long
+$long"
+_stays "labels with the colon after the bold" "**Why**: $long
+**How**: $long"
+_stays "a mark with text after it does not end code" "\`\`\`
+\`\`\` not the end
+$long
+$long
+\`\`\`"
+_stays "a mark four columns further in does not end code" "\`\`\`
+    \`\`\`
+$long
+$long
+\`\`\`"
+_joins "a second paragraph of an item with a wide marker" "10. item
+
+      $long
+      goes on" "10. item
+
+      $long goes on"
+_joins "a paragraph after a fence on the line of an item" "- \`\`\`
+  code
+  \`\`\`
+
+    $long
+    goes on" "- \`\`\`
+  code
+  \`\`\`
+
+    $long goes on"
+for marker in '-' '*' '+' '1.' '1)' '10)'; do
+  _stays "an item with $marker right after text" "$long
+$marker item"
+done
+_stays "code indented with a tab" $'Text\n\n\t'"$long"$'\n\t'"$long"
+_stays "a setext underline of one hyphen" "$long
+-"
+hundred="$(printf '%049d %050d' 0 0)"
+_joins "a line of 100 columns" "$hundred
+goes on" "$hundred goes on"
+_stays "a line of 101 columns" "${hundred}0
+goes on"
 
 dirty_repo=$(_tmpdir)/dirty
 _clone_feature_repo "$remote" "$dirty_repo"

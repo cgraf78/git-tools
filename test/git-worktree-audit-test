@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+# shellcheck source=test/lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
 set -uo pipefail
 
 ROOT=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

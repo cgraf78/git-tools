@@ -2,6 +2,8 @@
 # The watcher, exit, and done records.
 # shellcheck disable=SC2154 # common.sh sets the shared variables.
 
+# shellcheck source=test/lib/clean-env.sh
+. "$(dirname "$0")/../lib/clean-env.sh" || exit 1
 set -uo pipefail
 
 # shellcheck source=test/git-pr-watch/common.sh

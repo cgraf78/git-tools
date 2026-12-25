@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@4887a0d4d76df927f915356fd241e3024e2bbdb7
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@83ceb1401462bd088f98def3a2f86e07b841be11
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -71,4 +71,4 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This gate
       # verifies every unavoidable cgraf78/actions literal still matches that
       # single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@4887a0d4d76df927f915356fd241e3024e2bbdb7
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@83ceb1401462bd088f98def3a2f86e07b841be11

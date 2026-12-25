@@ -244,10 +244,10 @@ _ensure_base_current() {
 gt_require_repo
 _branch=$(gt_current_branch)
 _head="${_head:-$_branch}"
-git check-ref-format "refs/heads/$_head" >/dev/null 2>&1 ||
+gt_valid_branch_name "$_head" ||
   gt_usage_error "head is not a valid branch name: $_head"
 if [[ -n "$_base" ]]; then
-  git check-ref-format "refs/heads/$_base" >/dev/null 2>&1 ||
+  gt_valid_branch_name "$_base" ||
     gt_usage_error "base is not a valid branch name: $_base"
 fi
 
@@ -274,7 +274,7 @@ if [[ -z "$_base" ]]; then
     gt_die "could not resolve the base repository default branch"
   _base=$GT_CURRENT_REPO_DEFAULT_BRANCH
 fi
-git check-ref-format "refs/heads/$_base" >/dev/null 2>&1 ||
+gt_valid_branch_name "$_base" ||
   gt_die "base repository default is not a valid branch name: $_base"
 
 [[ "$_branch" != "$_base" ]] ||

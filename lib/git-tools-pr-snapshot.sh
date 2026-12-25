@@ -707,7 +707,7 @@ gt_pr_ci_vars() {
     shift 2
     [[ "$head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
     [[ "$base" =~ ^[A-Za-z0-9._/+=@,-]{1,255}$ ]] || return 1
-    git check-ref-format "refs/heads/$base" >/dev/null 2>&1 || return 1
+    gt_valid_branch_name "$base" || return 1
     n=$(printf '%02d' "$i")
     GT_PR_CI_VARS+=(-f "h$n=$head" -f "hw$n=$head:.github/workflows"
       -f "hg$n=$head:.github" -f "b$n=refs/heads/$base"

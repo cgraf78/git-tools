@@ -395,6 +395,44 @@ caller_state_result=$(bash -c '
 _assert_eq "branch validation preserves readonly caller state" "0" "$caller_state_rc"
 _assert_contains "branch validation still returns the structured record" \
   $'2\tOPEN\tfalse\tCLEAN\tfeature/b\t' "$caller_state_result"
+
+# Plain branch names are valid by Git's rules without asking it; the shortcut
+# must never accept a name that Git refuses. A failing `git` proves who decided.
+# shellcheck disable=SC2016 # expanded by the inner shell.
+_assert_eq "plain branch names need no Git process" "" "$(bash -c '
+  . "$1/lib/git-tools-pr.sh"
+  git() { return 1; }
+  for name in main feature/a-b_1 -x a/b/c/9 HEAD; do
+    gt_valid_branch_name "$name" || printf "%s refused\n" "$name"
+  done
+' bash "$ROOT" 2>&1)"
+# shellcheck disable=SC2016 # expanded by the inner shell.
+_assert_eq "Git decides about every other branch name" "" "$(bash -c '
+  . "$1/lib/git-tools-pr.sh"
+  for name in "" / /a a/ a//b . .a a. a..b a.lock a.lock/b v1.2 "a b" "a~1" "a^" \
+    "a:b" "a?" "a*" "a[b" "a\\b" @ "a@{b" a@b $'\''a\nb'\'' $'\''a\tb'\'' $'\''a\177'\'' \
+    $'\''\303\251'\'' $'\''a\377'\''; do
+    git check-ref-format "refs/heads/$name" 2>/dev/null; expected=$?
+    gt_valid_branch_name "$name"; actual=$?
+    [[ "$actual" == "$expected" ]] || printf "%q: %s, not %s\n" "$name" "$actual" "$expected"
+  done
+' bash "$ROOT" 2>&1)"
+# shellcheck disable=SC2016 # expanded by the inner shell.
+_assert_eq "lower-case text needs no other program" $'github.com/a/b-1\n-n\n%s' "$(bash -c '
+  . "$1/lib/git-tools-pr.sh"
+  tr() { printf "tr ran\n"; }
+  for text in github.com/a/b-1 -n %s; do gt_lowercase "$text"; done
+' bash "$ROOT" 2>&1)"
+# shellcheck disable=SC2016 # expanded by the inner shell.
+_assert_eq "each ASCII capital becomes lower case, nothing else changes" \
+  "abcdefghijklmnopqrstuvwxyz r_é.É" "$(bash -c '
+  . "$1/lib/git-tools-pr.sh"
+  # One at a time, so that a letter missing from the check shows.
+  for letter in A B C D E F G H I J K L M N O P Q R S T U V W X Y Z; do
+    printf "%s" "$(gt_lowercase "$letter")"
+  done
+  printf " %s\n" "$(gt_lowercase "R_é.É")"
+' bash "$ROOT" 2>&1)"
 url_result=$(PATH="$bin_dir:$PATH" git -C "$repo" pr-stack \
   https://github.test/example/repo/pull/2 --porcelain 2>&1)
 _assert_contains "qualified current-repository URL target is preserved" \

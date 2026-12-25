@@ -448,7 +448,7 @@ _resolve_targets() {
       *)
         if [[ "$target" =~ ^[1-9][0-9]*$ ]]; then
           _add_number "$target"
-        elif git check-ref-format "refs/heads/$target" >/dev/null 2>&1; then
+        elif gt_valid_branch_name "$target"; then
           _resolve_branch "$target"
           _add_number "$_resolved"
         else
@@ -898,7 +898,7 @@ _push_race() {
 
   ref=${_pr_ref[index]:--}
   [[ "$ref" != - && "${_pr_cross[index]:-}" == false ]] || return 1
-  git check-ref-format "refs/heads/$ref" >/dev/null 2>&1 || return 1
+  gt_valid_branch_name "$ref" || return 1
   # %(push) names the remote-tracking ref a push of the local branch updates
   # (empty without a local branch or push configuration). for-each-ref also
   # matches by prefix (refs/heads/$ref/...), so keep only the exact branch.

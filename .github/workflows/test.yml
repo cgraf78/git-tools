@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@83ceb1401462bd088f98def3a2f86e07b841be11
     with:
       # The pull request already ran macOS on the files that a merge pushes.
       macos-on-main: when-changed
@@ -25,6 +25,15 @@ jobs:
       profiles: base,jq
       shellcheck-inventory-path: .github/shellcheck-files.txt
       test-command: GIT_TOOLS_SKIP_SHELLCHECK=1 test/run
+      # macOS and Termux take more than twice as long as the other platforms,
+      # so each runs its suites on two machines. test/runner-test checks that
+      # the shares in each list are all of them.
+      test-shards: >-
+        [{"name": "1 of 2", "platforms": ["macOS"], "command": "GIT_TOOLS_SKIP_SHELLCHECK=1 test/run --shard 1/2"},
+         {"name": "2 of 2", "platforms": ["macOS"], "command": "GIT_TOOLS_SKIP_SHELLCHECK=1 test/run --shard 2/2"}]
+      termux-shards: >-
+        [{"name": "1 of 2", "command": "GIT_TOOLS_SKIP_SHELLCHECK=1 test/run --shard 1/2"},
+         {"name": "2 of 2", "command": "GIT_TOOLS_SKIP_SHELLCHECK=1 test/run --shard 2/2"}]
 
   fish-completions:
     name: Fish completions
@@ -62,4 +71,4 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This gate
       # verifies every unavoidable cgraf78/actions literal still matches that
       # single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@83ceb1401462bd088f98def3a2f86e07b841be11

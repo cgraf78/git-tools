@@ -71,7 +71,7 @@ mkdir -p "$fixture/lib" "$fixture/support" "$fixture/test" \
 cp "$ROOT/test/run" "$fixture/test/run"
 
 cat >"$fixture/lib/git-tools-inventory.sh" <<'EOF'
-git_tools_validate_commands() { :; }
+git_tools_validate_commands() { [[ ${PRECHECK_FAIL:-} != inventory ]]; }
 git_tools_commands() {
   printf '%s\n' one
   if [[ ${DISCOVERY_FAIL:-} == 1 ]]; then
@@ -84,7 +84,7 @@ git_tools_commands() {
 EOF
 cat >"$fixture/support/sync-launcher-bootstrap" <<'EOF'
 #!/usr/bin/env bash
-exit 0
+[[ ${PRECHECK_FAIL:-} != bootstrap ]]
 EOF
 cat >"$fixture/test/suite" <<'EOF'
 #!/usr/bin/env bash
@@ -500,6 +500,133 @@ else
     [[ -z "$descendant_pid" ]] || kill -KILL "$descendant_pid" 2>/dev/null || true
   fi
 fi
+
+# Shares of the suites for several machines. A suite in no share would go
+# missing from CI unnoticed, so compare what the shares start with the full
+# list, sorted but not deduplicated: a suite in two shares differs as well.
+full_list=$("$fixture/test/run" --list) || fail "runner lists the suites"
+for shares in 1 2 3; do
+  dealt=""
+  for ((share = 1; share <= shares; share++)); do
+    listed=$("$fixture/test/run" --shard "$share/$shares" --list) || listed=failed
+    dealt+="$listed"$'\n'
+  done
+  if [[ "$(printf '%s' "$dealt" | sort)" == "$(sort <<<"$full_list")" ]]; then
+    pass "$shares share(s) hold every suite exactly once"
+  else
+    fail "$shares share(s) hold every suite exactly once"
+    printf '%s\n' "$dealt" >&2
+  fi
+done
+
+started=""
+for share in 1 2; do
+  rm -rf "$state"
+  mkdir "$state"
+  run_status=0
+  TMPDIR="$runner_tmp" RUNNER_STATE="$state" GIT_TOOLS_SKIP_SHELLCHECK=1 \
+    GIT_TOOLS_TEST_JOBS=2 ONE_AT_A_TIME=1 \
+    "$fixture/test/run" --shard "$share/2" >"$output" 2>&1 || run_status=$?
+  [[ "$run_status" == 0 ]] || fail "share $share of 2 passes"
+  started+="$(cat "$state/order")"$'\n'
+done
+if [[ "$(printf '%s' "$started" | sort)" == "$("$fixture/test/run" --list | sed 's|^test/||; s|-test$||' | sort)" ]]; then
+  pass "two shares start every suite exactly once"
+else
+  fail "two shares start every suite exactly once"
+  printf '%s\n' "$started" >&2
+fi
+
+# A share must fail like an unsplit run does.
+failed_shares=0
+for share in 1 2; do
+  grep -Fxq test/one-test <<<"$("$fixture/test/run" --shard "$share/2" --list)" || continue
+  rm -rf "$state"
+  mkdir "$state"
+  run_status=0
+  TMPDIR="$runner_tmp" RUNNER_STATE="$state" GIT_TOOLS_SKIP_SHELLCHECK=1 \
+    GIT_TOOLS_TEST_JOBS=2 ONE_AT_A_TIME=1 FAIL_SUITE=one \
+    "$fixture/test/run" --shard "$share/2" >"$output" 2>&1 || run_status=$?
+  [[ "$run_status" != 7 ]] || failed_shares=$((failed_shares + 1))
+done
+if [[ "$failed_shares" == 1 ]]; then
+  pass "a share fails with its suite"
+else
+  fail "a share fails with its suite"
+fi
+for precheck in inventory bootstrap; do
+  for share in 1 2; do
+    rm -rf "$state"
+    mkdir "$state"
+    run_status=0
+    TMPDIR="$runner_tmp" RUNNER_STATE="$state" GIT_TOOLS_SKIP_SHELLCHECK=1 \
+      ONE_AT_A_TIME=1 PRECHECK_FAIL="$precheck" \
+      "$fixture/test/run" --shard "$share/2" >"$output" 2>&1 || run_status=$?
+    if [[ "$run_status" != 0 && -z "$(find "$state" -type f -print)" ]]; then
+      pass "share $share of 2 stops at a failed $precheck check"
+    else
+      fail "share $share of 2 stops at a failed $precheck check"
+    fi
+  done
+done
+
+rm -rf "$state"
+mkdir "$state"
+for arguments in "--shard" "--shard 0/2" "--shard 3/2" "--shard 1" "--shard 1/0" "--shard a/b" \
+  "--shard 99/99" "--shards 1/2" "extra"; do
+  run_status=0
+  # shellcheck disable=SC2086 # each word is an argument.
+  TMPDIR="$runner_tmp" RUNNER_STATE="$state" GIT_TOOLS_SKIP_SHELLCHECK=1 \
+    "$fixture/test/run" $arguments >"$output" 2>&1 || run_status=$?
+  if [[ "$run_status" == 2 && -z "$(find "$state" -type f -print)" ]]; then
+    pass "runner refuses '$arguments' before tests"
+  else
+    fail "runner refuses '$arguments' before tests"
+  fi
+done
+
+# The commands that CI starts. Platforms without shares run test-command, which
+# must be the whole run. Where a platform has shares, they must add up to the
+# suites of one whole run. A command must match exactly before it is run here
+# with --list: another option could list instead of test, or start this suite.
+workflow="$ROOT/.github/workflows/test.yml"
+whole_run="GIT_TOOLS_SKIP_SHELLCHECK=1 test/run"
+if [[ "$(grep -E '^ *test-command:' "$workflow")" == "      test-command: $whole_run" ]]; then
+  pass "CI's unsplit platforms run every suite"
+else
+  fail "CI's unsplit platforms run every suite"
+fi
+shard_entries() {
+  sed -n "/^      $1: >-\$/,/\]\$/p" "$workflow" | tail -n +2
+}
+check_shares() {
+  local label="$1" command listed dealt="" commands=0
+
+  while IFS= read -r command; do
+    commands=$((commands + 1))
+    listed="not a share: $command"
+    if [[ "$command" =~ ^"$whole_run --shard "[0-9]+/[0-9]+$ ]]; then
+      listed=$(cd "$ROOT" && eval "$command --list" </dev/null) || listed=failed
+    fi
+    dealt+="$listed"$'\n'
+  done
+  if ((commands > 1)) && [[ "$(printf '%s' "$dealt" | sort)" == "$(sort <<<"$full_list")" ]]; then
+    pass "CI's $label shares start every suite exactly once"
+  else
+    fail "CI's $label shares start every suite exactly once"
+    diff <(sort <<<"$full_list") <(printf '%s' "$dealt" | sort) >&2 || true
+  fi
+}
+full_list=$("$ROOT/test/run" --list) || fail "runner lists the real suites"
+# An entry without platforms would apply to all of them; "any" matches none of
+# the entries below, so it fails.
+platforms=$(shard_entries test-shards | jq -r '.[] | .platforms // ["any"] | .[]' | sort -u)
+while IFS= read -r platform; do
+  check_shares "${platform:-unnamed}" < <(shard_entries test-shards |
+    jq -r --arg platform "$platform" \
+      '.[] | select(.platforms // [] | index($platform)) | .command')
+done <<<"$platforms"
+check_shares Termux < <(shard_entries termux-shards | jq -r '.[].command')
 
 if ((failures > 0)); then
   printf '%s failure(s)\n' "$failures" >&2

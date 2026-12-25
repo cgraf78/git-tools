@@ -54,8 +54,10 @@ a row in its command table.
   inventory's listed programs when `shellcheck` is installed, and runs one
   suite or part per CPU, 4 to 8 at a time (`GIT_TOOLS_TEST_JOBS=1` for
   serial). It ends with how long each took; keep its `slow_commands` current.
+  `--shard N/M` runs one of M shares, and `--list` prints what would run.
 - CI: `GIT_TOOLS_SKIP_SHELLCHECK=1 test/run` on the shared shell matrix
-  (Linux distros, macOS, WSL, Termux; profiles `base,jq`), plus a separate
+  (Linux distros, macOS, WSL, Termux; profiles `base,jq`), with macOS
+  and Termux split into two shares each, plus a separate
   ShellCheck job. The Ubuntu Fish job runs
   `GIT_TOOLS_TEST_REQUIRE_FISH=1 test/extras-test` to require the Fish parser.
   CI has no `git-absorb`, and zsh only on macOS, so those cases mostly run

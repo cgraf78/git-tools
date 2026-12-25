@@ -367,7 +367,7 @@ gt_pr_view_tsv() {
       if [[ "$target" =~ ^[1-9][0-9]*$ ]]; then
         expected_number=$target
       elif [[ -n "$target" ]]; then
-        git check-ref-format "refs/heads/$target" >/dev/null 2>&1 || return 1
+        gt_valid_branch_name "$target" || return 1
         expected_head=$target
       fi
       ;;
@@ -445,7 +445,7 @@ gt_github_repo_identity_from_url() {
   repo=${path#*/}
   [[ -n "$host" && -n "$owner" && -n "$repo" && "$repo" != */* ]] || return 1
   normalized=$(gt_github_name_with_owner "$owner/$repo") || return 1
-  printf '%s/%s\n' "$host" "$normalized" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+  gt_lowercase "$host/$normalized"
 }
 
 # @brief Normalize the repository identity reached by one Git transport URL.
@@ -508,6 +508,35 @@ gt_github_repo_transport_identity_from_url() {
   printf '%s\n' "$effective_identity"
 }
 
+# @brief Print text and a newline, with ASCII capitals in lower case.
+# One run normalizes the same few identities dozens of times, nearly always in
+# lower case already, and starting a program is slow on macOS. So start `tr` only
+# when there is a capital (Bash 3.2 has no `${text,,}`). The letters are spelled
+# out because a range such as [A-Z] depends on the locale.
+gt_lowercase() {
+  case "$1" in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*)
+      printf '%s\n' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+      ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# @brief Succeed when refs/heads/<name> is a well-formed ref.
+# Git forbids certain characters, dots in certain places, and empty path
+# components. A name of ASCII letters, digits, `-` and `_` in non-empty
+# components has none of these, so it is valid without starting Git; Git decides
+# about every other name. This is a rule, not a remembered answer.
+gt_valid_branch_name() {
+  case "$1" in
+    "" | /* | */ | *//* | \
+      *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/-]*)
+      git check-ref-format "refs/heads/$1" >/dev/null 2>&1
+      ;;
+    *) return 0 ;;
+  esac
+}
+
 # @brief Normalize a structured GitHub nameWithOwner value.
 gt_github_name_with_owner() {
   local name="$1" owner repo
@@ -517,7 +546,7 @@ gt_github_name_with_owner() {
   repo=${name#*/}
   [[ "$owner" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || return 1
   [[ "$repo" =~ ^[A-Za-z0-9._-]+$ && "$repo" != . && "$repo" != .. ]] || return 1
-  printf '%s/%s\n' "$owner" "$repo" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+  gt_lowercase "$owner/$repo"
 }
 
 # @brief Derive the exact GitHub head-repository identity from structured PR data.
@@ -535,7 +564,7 @@ gt_pr_head_repo_identity() {
       ;;
     *) return 1 ;;
   esac
-  printf '%s/%s\n' "$host" "$normalized" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+  gt_lowercase "$host/$normalized"
 }
 
 # @brief Parse a GitHub pull request URL without conflating its repository and
@@ -575,8 +604,7 @@ gt_parse_pr_url() {
   fi
   [[ -n "$owner" && -n "$repo" && "$marker" == pull ]] || return 1
   [[ "$number" =~ ^[1-9][0-9]*$ ]] || return 1
-  GT_PR_URL_IDENTITY=$(printf '%s/%s/%s\n' "$host" "$owner" "$repo" |
-    LC_ALL=C tr '[:upper:]' '[:lower:]')
+  GT_PR_URL_IDENTITY=$(gt_lowercase "$host/$owner/$repo")
   GT_PR_URL_NUMBER=$number
   # Keep the local referenced so set -u and older ShellCheck versions agree the
   # suffix split is intentional even though callers only need its presence.
@@ -616,7 +644,7 @@ _gt_apply_repo_identity_tsv() {
   [[ "$output" != *$'\n'* ]] || return 1
   [[ "$name" == */* && "$name" != */*/* ]] || return 1
   identity=$(gt_github_repo_identity_from_url "$url") || return 1
-  normalized_name=$(printf '%s\n' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  normalized_name=$(gt_lowercase "$name")
   identity_name=${identity#*/}
   [[ "$identity_name" == "$normalized_name" ]] || return 1
   GT_CURRENT_REPO_IDENTITY=$identity
@@ -768,7 +796,7 @@ gt_load_current_repo_default_branch() {
     --json defaultBranchRef \
     --jq '.defaultBranchRef.name // ""') || return 1
   [[ -n "$output" && "$output" != *$'\n'* ]] || return 1
-  git check-ref-format "refs/heads/$output" >/dev/null 2>&1 || return 1
+  gt_valid_branch_name "$output" || return 1
   # shellcheck disable=SC2034 # consumed by git-pr-open after dynamic source
   GT_CURRENT_REPO_DEFAULT_BRANCH=$output
 }
@@ -828,8 +856,8 @@ gt_validate_pr_record_tsv() {
   [[ -n "$state" && -n "$merge_state" && -n "$head" && -n "$base" ]] || return 1
   case "$draft" in true | false) ;; *) return 1 ;; esac
   case "$cross" in true | false) ;; *) return 1 ;; esac
-  git check-ref-format "refs/heads/$head" >/dev/null 2>&1 || return 1
-  git check-ref-format "refs/heads/$base" >/dev/null 2>&1 || return 1
+  gt_valid_branch_name "$head" || return 1
+  gt_valid_branch_name "$base" || return 1
 
   gt_load_current_repo_identity || return 1
   current_name=${GT_CURRENT_REPO_IDENTITY#*/}

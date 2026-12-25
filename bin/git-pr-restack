@@ -153,13 +153,13 @@ done
 [[ -z "$_base_oid_override" || "$_push" == 0 ]] ||
   gt_usage_error "--base-oid requires --no-push"
 if [[ -n "$_base_override" ]]; then
-  git check-ref-format "refs/heads/$_base_override" >/dev/null 2>&1 ||
+  gt_valid_branch_name "$_base_override" ||
     gt_usage_error "base is not a valid branch name: $_base_override"
 fi
 case "$_fork" in
   '' | oid:*) ;;
   *)
-    git check-ref-format "refs/heads/$_fork" >/dev/null 2>&1 ||
+    gt_valid_branch_name "$_fork" ||
       gt_usage_error "fork is not a valid branch name: $_fork"
     ;;
 esac
@@ -185,7 +185,7 @@ _checkout_head() {
 _resolve_base_branch_oid() {
   local remote="$1" url="$2" ref="$3" label="$4" status=0 oid
 
-  git check-ref-format "refs/heads/$ref" >/dev/null 2>&1 ||
+  gt_valid_branch_name "$ref" ||
     gt_die "$label is not a valid branch name: $ref"
   if [[ "$_dry_run" == 1 ]]; then
     gt_say "would fetch refs/heads/$ref from $remote"
@@ -284,7 +284,7 @@ fi
 gt_bool "$_draft" && gt_die "PR #$_number is a draft"
 
 _new_base="${_base_override:-$_current_base}"
-git check-ref-format "refs/heads/$_new_base" >/dev/null 2>&1 ||
+gt_valid_branch_name "$_new_base" ||
   gt_die "base is not a valid branch name: $_new_base"
 
 _head_remote_url=""

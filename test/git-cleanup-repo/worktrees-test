@@ -77,9 +77,18 @@ _park() {
 IFS=$'\t' read -r in_use_repo in_use_dir < <(_in_use_repo)
 _park "$in_use_dir"
 in_use_pid=$_parked_pid
-result=$(git -C "$in_use_repo" cleanup-repo --all --remove-worktrees --dry-run 2>&1)
+local_vars_trace=$(_tmpdir)/git.trace
+result=$(GIT_TRACE="$local_vars_trace" \
+  git -C "$in_use_repo" cleanup-repo --all --remove-worktrees --dry-run 2>&1)
 _assert_contains "dry run skips a worktree a process is parked in" \
   "skipping busy; worktree is in use by process $in_use_pid: $in_use_dir" "$result"
+_assert_eq "removing worktrees asks Git for its local variables once" 1 \
+  "$(grep -c 'rev-parse --local-env-vars' "$local_vars_trace")"
+local_vars_trace=$(_tmpdir)/git.trace
+GIT_TRACE="$local_vars_trace" git -C "$in_use_repo" cleanup-repo --dry-run \
+  --no-fetch --no-update-base >/dev/null 2>&1
+_assert_eq "a run that stays in one worktree does not ask for them" 0 \
+  "$(grep -c 'rev-parse --local-env-vars' "$local_vars_trace")"
 result=$(git -C "$in_use_repo" cleanup-repo --all --remove-worktrees 2>&1)
 _assert_contains "skips a worktree a process is parked in" \
   "skipping busy; worktree is in use by process $in_use_pid: $in_use_dir" "$result"

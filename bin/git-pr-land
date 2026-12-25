@@ -517,6 +517,8 @@ _require_expected_topology() {
 }
 
 gt_require_repo
+# Failing here is no error: the first call that needs the list reports it.
+gt_load_git_local_env_vars 2>/dev/null || true
 gt_refuse_external_checkout "$_dry_run"
 gt_find_current_worktree || gt_die "could not resolve current worktree"
 _invoking_worktree=$GT_WORKTREE_PATH

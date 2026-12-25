@@ -13,8 +13,12 @@ repo_dry=$(_tmpdir)
 remote_dry=$(_tmpdir)
 log_dry=$(_tmpdir)/gh.log
 _init_repo "$repo_dry" "$remote_dry"
-result=$(GH_LOG="$log_dry" PATH="$bin_dir:$PATH" _pr_land "$repo_dry" 4 --dry-run 2>&1)
+trace_dry=$(_tmpdir)/git.trace
+result=$(GIT_TRACE="$trace_dry" GH_LOG="$log_dry" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo_dry" 4 --dry-run 2>&1)
 rc=$?
+_assert_eq "asks Git for its local variables once per run" 1 \
+  "$(grep -c 'rev-parse --local-env-vars' "$trace_dry")"
 _assert_contains "dry run prints merge command" "would run: gh pr merge 4 --squash" "$result"
 _assert_eq "dry run succeeds" "0" "$rc"
 _assert_contains "dry run reports what it would land" \

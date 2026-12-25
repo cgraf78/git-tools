@@ -1419,6 +1419,8 @@ if [[ "$_porcelain" == 1 ]]; then
 fi
 _ensure_repo_ready
 if [[ "$_remove_worktrees" == 1 ]]; then
+  # Failing here is no error: the first call that needs the list reports it.
+  gt_load_git_local_env_vars 2>/dev/null || true
   gt_cleanup_load_prune_paths || _die "$GT_CLEANUP_ERROR"
 fi
 _resolve_remote

@@ -686,6 +686,17 @@ gt_branch_content_merged() {
   _gt_branch_content_merged_oids "$branch" "$base"
 }
 
+# @brief Remember the names of Git's repository-local variables for this run.
+# The list is compiled into Git, so it is the same in every repository. A command
+# that crosses worktrees calls this once up front: most calls below run in
+# command substitutions, where a remembered list would be lost each time. A
+# failure is left for the first call that needs the list to report.
+gt_load_git_local_env_vars() {
+  [[ "${_GT_GIT_LOCAL_ENV_VARS_READY:-}" != 1 ]] || return 0
+  _GT_GIT_LOCAL_ENV_VARS=$(git rev-parse --local-env-vars) || return 1
+  _GT_GIT_LOCAL_ENV_VARS_READY=1
+}
+
 # @brief Run git after clearing repository-local environment inherited from git.
 # @param ... Arguments passed to git.
 #
@@ -700,10 +711,7 @@ gt_git_without_local_env() {
   local -a env_args=()
 
   # Resolve lazily so commands that never cross repositories pay nothing.
-  if [[ "${_GT_GIT_LOCAL_ENV_VARS_READY:-}" != 1 ]]; then
-    _GT_GIT_LOCAL_ENV_VARS=$(git rev-parse --local-env-vars) || return 1
-    _GT_GIT_LOCAL_ENV_VARS_READY=1
-  fi
+  gt_load_git_local_env_vars || return 1
   local_vars=${_GT_GIT_LOCAL_ENV_VARS:-}
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue

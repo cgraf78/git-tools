@@ -1,6 +1,32 @@
 #!/usr/bin/env bash
+# Run every suite, or one share of them.
+# Usage: test/run [--shard N/M] [--list]
+#
+# --shard runs the Nth of M shares, so that CI can spread the suites over M
+# machines: every suite is in exactly one share, whatever M is. --list prints
+# the suites that would run instead.
 
 set -euo pipefail
+
+usage_error() {
+  printf 'test/run: %s\nusage: test/run [--shard N/M] [--list]\n' "$1" >&2
+  exit 2
+}
+
+shard=1 shards=1 list_only=0
+while (($# > 0)); do
+  case "$1" in
+    --list) list_only=1 ;;
+    --shard)
+      [[ "${2:-}" =~ ^([1-9][0-9]?)/([1-9][0-9]?)$ ]] || usage_error '--shard needs N/M'
+      shard=${BASH_REMATCH[1]} shards=${BASH_REMATCH[2]}
+      ((shard <= shards)) || usage_error "there is no share $shard of $shards"
+      shift
+      ;;
+    *) usage_error "unknown argument: $1" ;;
+  esac
+  shift
+done
 
 ROOT=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
@@ -66,6 +92,27 @@ for slow in "${slow_commands[@]}" ""; do
     [[ "$suite" != "$slow" ]] || start_order+=("$index")
   done
 done
+
+# Deal the suites out in that order, so that every share gets some of the slow
+# ones. The suites it does not get leave the run altogether.
+if ((shards > 1)); then
+  share=()
+  for position in "${!start_order[@]}"; do
+    ((position % shards != shard - 1)) || share+=("${start_order[$position]}")
+  done
+  ((${#share[@]} > 0)) || usage_error "share $shard of $shards is empty"
+  start_order=("${share[@]}")
+  for index in "${!test_files[@]}"; do
+    [[ " ${start_order[*]} " == *" $index "* ]] || unset "test_files[$index]"
+  done
+fi
+
+if ((list_only)); then
+  for index in "${!test_files[@]}"; do
+    printf '%s\n' "${test_files[$index]#"$ROOT/"}"
+  done
+  exit 0
+fi
 
 "$ROOT/support/sync-launcher-bootstrap" --check
 

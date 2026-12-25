@@ -63,6 +63,10 @@ a row in its command table.
 
 ## Test isolation
 
+- The first command of every suite and part loads `test/lib/clean-env.sh`, which
+  starts it again with the variables listed there and no others. Add a new test
+  switch to that list by its exact name, never a prefix, and never a variable
+  that holds or names a credential.
 - The parts of a split suite run at the same time and share no state: a case
   that needs an earlier case's repository belongs in the same part. A part
   sources `common.sh` and ends with `gt_test_part_finish`.

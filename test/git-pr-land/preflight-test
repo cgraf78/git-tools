@@ -184,6 +184,21 @@ _assert_contains "ambiguous merge: reports verified server state" \
   "is merged despite merge command exit 1" "$result"
 _assert_contains "ambiguous merge: completes landing" "landed PR #4" "$result"
 
+# A push just before the merge moves the head, and GitHub refuses the pinned
+# merge. The changed topology must not turn that into "merged".
+repo_moved_head=$(_tmpdir)
+remote_moved_head=$(_tmpdir)
+_init_repo "$repo_moved_head" "$remote_moved_head"
+rc=0
+result=$(GH_PR_CASE=head-moved-before-merge GH_STATE="$(_tmpdir)/merged" \
+  GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" \
+  _pr_land "$repo_moved_head" 4 2>&1) || rc=$?
+_assert_eq "head moved before the merge: exits nonzero" "1" "$rc"
+_assert_contains "head moved before the merge: reports the failed merge" \
+  "merge command failed for PR #4 (state: OPEN)" "$result"
+_assert_not_contains "head moved before the merge: never says merged" \
+  "PR #4 merged" "$result"
+
 repo_queued=$(_tmpdir)
 remote_queued=$(_tmpdir)
 log_queued=$(_tmpdir)/gh.log

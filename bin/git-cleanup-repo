@@ -275,7 +275,10 @@ _default_branch() {
 _cleanup_dry_objects() {
   local status=$?
 
-  trap - EXIT HUP INT TERM
+  trap - EXIT
+  # A second signal must not end this before everything is gone.
+  trap '' HUP INT TERM
+  _stop_lookups
   if [[ -n "${_dry_object_root:-}" ]]; then
     rm -rf -- "$_dry_object_root" || status=2
   fi
@@ -746,17 +749,12 @@ _load_tip_dates() {
     _tip_dates=$'\n'
 }
 
-# Decide one branch. Prints `<code> TAB <detail>` and succeeds with a deletion
-# reason (merged, content-merged, tree-landed, merged-pr, upstream-gone, or
-# all), or fails, printing a keep code when one applies (too-new, open-pr,
-# closed-pr, pr-unknown when pull request evidence was wanted but could not
-# be read, or unpublished when its upstream is gone but GitHub never saw its
-# tip). When the merge is simply unproven it prints an empty code, with a
-# human hint as the detail when pull request evidence offers one.
-_delete_reason() {
-  local branch="$1" branch_oid="$2" upstream_track="$3" remote_name="$4"
-  local remote_ref="$5" proof touched now lineage kind="" number=""
-  local other_number="" other_base=""
+# Decide one branch from local facts. Prints `<code> TAB <detail>` and succeeds
+# with a deletion reason (merged, content-merged, tree-landed, or all), or
+# returns 1 with the keep code too-new. Returns 2, printing nothing, when the
+# merge is not proven locally; _unproven_reason decides then.
+_local_reason() {
+  local branch="$1" branch_oid="$2" proof touched now
 
   if [[ "$_all" == 1 ]]; then
     printf 'all\t\n'
@@ -778,9 +776,22 @@ _delete_reason() {
     printf '%s\t\n' "$proof"
     return 0
   fi
-  if [[ -n "$_github_repo" ]]; then
-    lineage=$(gt_cleanup_pr_lineage "$_github_host" "$_github_repo" \
-      "$branch" "$branch_oid" "$_base_oid" "$_base") || lineage="unknown"
+  return 2
+}
+
+# Decide a branch whose merge is not proven locally from its pull requests
+# (`$5`, as _look_up_pull_requests recorded them; empty without that evidence)
+# and its upstream. Prints `<code> TAB <detail>` and succeeds with a deletion
+# reason (merged-pr or upstream-gone), or fails, printing a keep code when one
+# applies (open-pr, closed-pr, pr-unknown when pull request evidence was wanted
+# but could not be read, or unpublished when its upstream is gone but GitHub
+# never saw its tip). When the merge is simply unproven it prints an empty code,
+# with a human hint as the detail when pull request evidence offers one.
+_unproven_reason() {
+  local branch="$1" upstream_track="$2" remote_name="$3" remote_ref="$4"
+  local lineage="$5" kind="" number="" other_number="" other_base=""
+
+  if [[ -n "$lineage" ]]; then
     IFS=$'\t' read -r kind number other_number other_base <<<"$lineage"
     case "$kind" in
       merged)
@@ -820,6 +831,156 @@ _delete_reason() {
       "$other_base" "$_base"
   fi
   return 1
+}
+
+# How many branches are looked up on GitHub at the same time. Each lookup is two
+# or more requests in a row, which used to be most of a cleanup's time. A low
+# number is enough, and it leaves room for other processes (Android limits an
+# app's) and for other clients of the same GitHub account.
+_lookup_width=4
+_lookup_dir=""
+_lookup_pids=""
+# While lookups are being started: the last background process before them.
+_lookup_starting=""
+
+# Stop and reap lookups that still run, and remove their directory. Each one
+# leads its own process group, so its `gh` and `jq` end with it.
+_stop_lookups() {
+  local pid tries=0
+
+  # With job control on, Bash would report every stopped lookup.
+  set +m
+  # A signal can arrive after a lookup started and before it was recorded.
+  if [[ -n "$_lookup_starting" && "${!:-none}" != "$_lookup_starting" ]]; then
+    _lookup_pids+=" $!"
+  fi
+  _lookup_starting=""
+  for pid in $_lookup_pids; do
+    kill -TERM -- "-$pid" 2>/dev/null || true
+  done
+  # Two seconds in all, then the hard way.
+  for pid in $_lookup_pids; do
+    while ((tries < 20)) && kill -0 -- "-$pid" 2>/dev/null; do
+      sleep 0.1 || break
+      tries=$((tries + 1))
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  _lookup_pids=""
+  [[ -z "$_lookup_dir" ]] || rm -rf -- "$_lookup_dir"
+  _lookup_dir=""
+}
+
+# End as the signal would have ended this command without lookups to stop.
+_abort_lookups() {
+  trap '' HUP INT TERM
+  trap - EXIT
+  _stop_lookups
+  trap - "$1"
+  kill -s "$1" "$$"
+}
+
+_look_up_pull_request() {
+  gt_cleanup_pr_lineage "$_github_host" "$_github_repo" "${_branches[$1]}" \
+    "${_branch_oids[$1]}" "$_base_oid" "$_base" || printf 'unknown\n'
+}
+
+# Record what GitHub knows about the branches with the given indexes in
+# _lineages, side by side when there are several. A lookup only reads, and no
+# answer depends on another branch. An answer counts only with its end mark;
+# without one, or without a place to put it, that branch is looked up again
+# here.
+_look_up_pull_requests() {
+  local index answer options=$- own_traps=0 again=""
+
+  if (($# > 1)); then
+    # A dry run has its own traps for its object store, and they call
+    # _stop_lookups too.
+    if [[ -z "${_dry_object_root:-}" ]]; then
+      own_traps=1
+      trap _stop_lookups EXIT
+      trap '_abort_lookups HUP' HUP
+      trap '_abort_lookups INT' INT
+      trap '_abort_lookups TERM' TERM
+    fi
+    # A terminal signal reaches mktemp too. Let it finish and name its
+    # directory, so that the trap can remove it.
+    _lookup_dir=$(
+      trap '' HUP INT TERM
+      mktemp -d "${TMPDIR:-/tmp}/git-cleanup-repo-lookup.XXXXXX" 2>/dev/null
+    ) || _lookup_dir=""
+    if [[ -n "$_lookup_dir" ]]; then
+      # A subshell can inherit the monitor option without actual job control.
+      set +m
+      set -m
+      _lookup_starting=${!:-none}
+      for index in "$@"; do
+        # In its own process group, a question on the terminal would stop it.
+        GIT_TERMINAL_PROMPT=0 _look_up_to_file "$index" </dev/null &
+        _lookup_pids+=" $!"
+      done
+      _lookup_starting=""
+      [[ "$options" == *m* ]] || set +m
+      for index in $_lookup_pids; do
+        wait "$index" 2>/dev/null || true
+      done
+      _lookup_pids=""
+    fi
+  fi
+  for index in "$@"; do
+    answer=""
+    if [[ -n "$_lookup_dir" ]]; then
+      answer=$(cat "$_lookup_dir/$index" 2>/dev/null) || answer=""
+    fi
+    if [[ "$answer" == *$'\nend' ]]; then
+      _lineages[index]=${answer%$'\nend'}
+    else
+      again+=" $index"
+    fi
+  done
+  _stop_lookups
+  ((own_traps == 0)) || trap - EXIT HUP INT TERM
+  for index in $again; do
+    _lineages[index]=$(_look_up_pull_request "$index")
+  done
+}
+
+_look_up_to_file() {
+  local answer
+
+  answer=$(_look_up_pull_request "$1")
+  # Without an answer file this branch is looked up again.
+  { printf '%s\nend\n' "$answer" >"$_lookup_dir/$1"; } 2>/dev/null
+}
+
+# Decide the branches from index `$1` on, up to and including the last one whose
+# lookup can run beside the others. Sets _decisions and _decision_statuses for
+# them, and _decided_until to the first index left. Deciding changes nothing,
+# and a deletion checks the exact tip again.
+_decide_branches() {
+  local index="$1" status
+  local -a pending=()
+
+  while ((index < ${#_branches[@]} && ${#pending[@]} < _lookup_width)); do
+    status=0
+    _decisions[index]=$(_local_reason "${_branches[$index]}" \
+      "${_branch_oids[$index]}") || status=$?
+    _decision_statuses[index]=$status
+    _lineages[index]=""
+    ((status != 2)) || pending+=("$index")
+    index=$((index + 1))
+  done
+  _decided_until=$index
+  ((${#pending[@]} > 0)) || return 0
+  [[ -z "$_github_repo" ]] || _look_up_pull_requests "${pending[@]}"
+  for index in "${pending[@]}"; do
+    status=0
+    _decisions[index]=$(_unproven_reason "${_branches[$index]}" \
+      "${_upstream_tracks[$index]}" "${_upstream_remotes[$index]}" \
+      "${_upstream_refs[$index]}" "${_lineages[$index]}") || status=$?
+    _decision_statuses[index]=$status
+  done
 }
 
 _inventory_branches() {
@@ -905,7 +1066,12 @@ _cleanup_branches() {
   _inventory_branches
   # Branches an alias points at were reported (kept) by the inventory itself.
   skipped=${#_symref_branches[@]}
+  _decisions=()
+  _decision_statuses=()
+  _lineages=()
+  _decided_until=0
   for index in "${!_branches[@]}"; do
+    ((index < _decided_until)) || _decide_branches "$index"
     branch=${_branches[$index]}
     branch_oid=${_branch_oids[$index]}
     upstream=${_upstreams[$index]}
@@ -913,9 +1079,8 @@ _cleanup_branches() {
     remote_name=${_upstream_remotes[$index]}
     remote_ref=${_upstream_refs[$index]}
 
-    decision=""
-    if decision=$(_delete_reason "$branch" "$branch_oid" "$upstream_track" \
-      "$remote_name" "$remote_ref"); then
+    decision=${_decisions[$index]}
+    if [[ "${_decision_statuses[$index]}" == 0 ]]; then
       code=${decision%%$'\t'*}
       detail=${decision#*$'\t'}
       label=""

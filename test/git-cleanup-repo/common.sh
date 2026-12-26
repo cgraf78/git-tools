@@ -307,7 +307,8 @@ _tool_artifacts() {
   local artifact
   for artifact in \
     "$1"/git-tools-patch.* \
-    "$1"/git-cleanup-repo-dry.*; do
+    "$1"/git-cleanup-repo-dry.* \
+    "$1"/git-cleanup-repo-lookup.*; do
     [[ -e "$artifact" ]] || continue
     printf '%s\n' "$artifact"
   done

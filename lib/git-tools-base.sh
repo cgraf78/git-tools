@@ -1361,3 +1361,175 @@ gt_worktree_in_use() {
   done
   return 1
 }
+
+# Succeed when merge commit $1 with the parents $2... holds more than the merge
+# of its parents, 1 when it does not, 2 when that cannot be determined. Files
+# that conflict are left out and listed in _gt_conflicted_paths. No Git redoes a merge of more than two parents this way; there,
+# a change that is in none of the parents counts. Git before 2.38 cannot redo any
+# merge without a checkout. That same sign is too weak for a refusal there, since
+# a resolved conflict or two close changes show it as well, so it is only
+# reported.
+_gt_merge_has_own_edits() {
+  local oid="$1" record tree="" status="" combined old_git=0
+  local -a paths=(":(top)")
+  shift
+
+  _gt_conflicted_paths=()
+  if (($# == 2)); then
+    while IFS= read -r -d '' record; do
+      case "$record" in
+        status=*) status=${record#status=} ;;
+        "") ;;
+        *)
+          if [[ -z "$tree" ]]; then
+            tree=$record
+          else
+            paths+=(":(top,exclude,literal)$record")
+            _gt_conflicted_paths+=("$record")
+          fi
+          ;;
+      esac
+    done < <(
+      status=0
+      git merge-tree --write-tree --allow-unrelated-histories -z --name-only \
+        --no-messages "$1" "$2" 2>/dev/null || status=$?
+      printf 'status=%s\0' "$status"
+    )
+    case "$status" in
+      0 | 1)
+        status=0
+        git diff-tree -r --quiet "$tree" "$oid" -- "${paths[@]}" 2>/dev/null ||
+          status=$?
+        case "$status" in
+          0) return 1 ;;
+          1) return 0 ;;
+          *) return 2 ;;
+        esac
+        ;;
+      129) old_git=1 ;; # A usage error: this Git does not know the mode.
+      *) return 2 ;;
+    esac
+  fi
+  combined=$(git diff-tree --cc --no-commit-id -r "$oid" 2>/dev/null) || return 2
+  [[ -n "$combined" ]] || return 1
+  ((old_git == 0)) || {
+    printf '%s: note: merge commit %s may hold edits of its own, which a rebase drops; this Git is too old to tell (2.38 can)\n' \
+      "${gt_command:-git-tools}" "$oid" >&2
+    return 1
+  }
+}
+
+# Succeed when a side of a merge has commits for path $3 that the rebase does not
+# replay, 2 when that cannot be determined. $1 is the side, $2 the other side,
+# and what follows are the commits whose history is not replayed.
+_gt_side_has_dropped_commits() {
+  local side="$1" other="$2" where all replayed
+  local -a range=(--count --full-history --no-merges "$side" "^$other")
+  where=":(top,literal)$3"
+  shift 3
+
+  all=$(git rev-list "${range[@]}" -- "$where" 2>/dev/null) || return 2
+  # The file has another name on this side, so any of its commits may matter.
+  if ((all == 0)); then
+    where=":(top)"
+    all=$(git rev-list "${range[@]}" -- "$where" 2>/dev/null) || return 2
+  fi
+  replayed=$(git rev-list "${range[@]}" "${@/#/^}" -- "$where" 2>/dev/null) ||
+    return 2
+  ((all > replayed))
+}
+
+# Succeed when a rebase of branch head $2 loses the resolution of a conflict in
+# merge commit $1. The commits that follow are those whose history the rebase does not replay: the new
+# base, and an old one. The rebase stops at the conflict again, in plain sight,
+# when it replays the commits of one side. It does not when both sides hold
+# commits that it leaves out, such as those of a parent branch that has landed.
+#
+# Nothing is lost when the file is as in a parent or a base, or when the branch
+# ends with the file of a base, whatever its merges held. Nor is it when the
+# owner of a base resolved the conflict in the same way, so that the file is as in
+# one of its commits, or as that commit merged with what the branch itself changes.
+_gt_conflict_resolution_lost() {
+  local oid="$1" head="$2" path version final known commits merged status fork_point
+  shift 2
+
+  fork_point=$(git merge-base "$oid^1" "$oid^2" 2>/dev/null) || fork_point=""
+  for path in "${_gt_conflicted_paths[@]}"; do
+    status=0
+    _gt_side_has_dropped_commits "$oid^1" "$oid^2" "$path" "$@" || status=$?
+    ((status != 0)) || _gt_side_has_dropped_commits "$oid^2" "$oid^1" "$path" "$@" ||
+      status=$?
+    case "$status" in
+      0) ;;
+      1) continue ;;
+      *) return 2 ;;
+    esac
+    # A failed lookup reads as an absent file, which only leads to a refusal.
+    version=$(git rev-parse --verify -q "$oid:$path") || version=""
+    final=$(git rev-parse --verify -q "$head:$path") || final=""
+    for known in "$@"; do
+      [[ "$(git rev-parse --verify -q "$known:$path")" != "$final" ]] || continue 2
+    done
+    for known in "$@" "$oid^1" "$oid^2"; do
+      [[ "$(git rev-parse --verify -q "$known:$path")" != "$version" ]] || continue 2
+    done
+    # The newest 100 are plenty, and bound the time for a file that often changes.
+    commits=$(git rev-list --max-count=100 "$@" ${fork_point:+"^$fork_point"} -- \
+      ":(top,literal)$path" 2>/dev/null) || return 2
+    while read -r known; do
+      [[ -n "$known" ]] || continue
+      [[ "$(git rev-parse --verify -q "$known:$path")" != "$version" ]] || continue 2
+      merged=$(git merge-tree --write-tree --name-only --no-messages \
+        "$known" "$oid^1" 2>/dev/null) || :
+      merged=${merged%%$'\n'*}
+      [[ -z "$merged" ||
+        "$(git rev-parse --verify -q "$merged:$path")" != "$version" ]] || continue 2
+    done <<<"$commits"
+    return 0
+  done
+  return 1
+}
+
+# @brief Find a merge commit with edits of its own among the commits that a
+# rebase would replay. A rebase leaves merge commits out, so what somebody
+# changed in one (a call adapted to a renamed function, say) is gone afterwards
+# without a word. Sets GT_EDITED_MERGE_OID and succeeds when there is one,
+# returns 1 when there is none, and 2 when that cannot be determined.
+# @param --first-parent Look only at merges made on the branch itself, not at
+# those that came in with a merge; for a base that may be out of date.
+# @param $1 Head of the branch. @param $@ Commits whose history the rebase does
+# not replay: the new base, and the old one if there is one.
+gt_find_edited_merge() {
+  local head merges oid parents status
+  local -a range=()
+
+  GT_EDITED_MERGE_OID=""
+  if [[ "$1" == --first-parent ]]; then
+    range+=("$1")
+    shift
+  fi
+  head="$1"
+  shift
+  range+=("$head" "${@/#/^}")
+  merges=$(git rev-list --merges --parents "${range[@]}" -- 2>/dev/null) || return 2
+  while read -r oid parents; do
+    [[ -n "$oid" ]] || continue
+    status=0
+    # shellcheck disable=SC2086 # a list of object IDs
+    _gt_merge_has_own_edits "$oid" $parents || status=$?
+    if ((status == 1 && ${#_gt_conflicted_paths[@]} > 0)); then
+      status=0
+      _gt_conflict_resolution_lost "$oid" "$head" "$@" || status=$?
+    fi
+    case "$status" in
+      0)
+        # shellcheck disable=SC2034 # consumed by the commands
+        GT_EDITED_MERGE_OID=$oid
+        return 0
+        ;;
+      1) ;;
+      *) return 2 ;;
+    esac
+  done <<<"$merges"
+  return 1
+}

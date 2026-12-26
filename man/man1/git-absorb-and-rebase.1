@@ -12,7 +12,11 @@ folds those fixups with a non-interactive autosquash rebase.
 .PP
 The command operates only on staged changes. It refuses active
 rebase, merge, cherry-pick, or revert states, and rolls back partial fixup
-generation if git-absorb leaves staged changes behind.
+generation if git-absorb leaves staged changes behind. The rebase leaves merge
+commits out, so the command also refuses when one of them holds edits of its
+own, and names the
+.B \-\-base
+that keeps them.
 .SH OPTIONS
 .TP
 .BR \-b ", " \-\-base " " \fIrev\fR

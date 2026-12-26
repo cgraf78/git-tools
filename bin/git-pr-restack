@@ -254,6 +254,27 @@ _require_expected_topology() {
     gt_die "PR #$_number topology changed since stack discovery"
 }
 
+# The rebase drops merge commits, so refuse when one holds edits of its own. What
+# the new base or the fork point already contains is not replayed. A dry run
+# fetches nothing; without the commits it cannot tell and leaves it to the real
+# run.
+_refuse_edited_merge() {
+  local oid status=0
+
+  if [[ "$_dry_run" == 1 ]]; then
+    for oid in "$_head_oid" "$_onto_oid" ${_fork_oid:+"$_fork_oid"}; do
+      git cat-file -e "$oid^{commit}" 2>/dev/null || return 0
+    done
+  fi
+  gt_find_edited_merge "$_head_oid" "$_onto_oid" ${_fork_oid:+"$_fork_oid"} ||
+    status=$?
+  case "$status" in
+    0) gt_die "PR #$_number contains merge commit $GT_EDITED_MERGE_OID with edits of its own, which the rebase would drop; nothing was changed. See them with: git show --remerge-diff $GT_EDITED_MERGE_OID. Rebase $_head yourself and make those edits again, or merge $_new_base into it instead" ;;
+    1) ;;
+    *) gt_die "could not check the merge commits of PR #$_number for edits of their own" ;;
+  esac
+}
+
 gt_require_repo
 gt_require_gh
 if [[ "$_dry_run" != 1 ]]; then
@@ -338,10 +359,6 @@ else
 fi
 [[ "$_checkout_head_oid" == "$_head_oid" ]] ||
   gt_die "local PR head does not match pull request head OID"
-_checkout_head "$_head" "$_head_oid"
-if [[ "$_dry_run" != 1 ]]; then
-  _require_local_head_state "$_head_oid" checkout
-fi
 if [[ -n "$_base_oid_override" ]]; then
   _onto_oid=$(_resolve_internal_oid "oid:$_base_oid_override" base)
   _onto_display=$_onto_oid
@@ -350,11 +367,7 @@ else
     "$_base_remote" "$_base_remote_url" "$_new_base" base)
   _onto_display="$_base_remote/$_new_base"
 fi
-_require_expected_topology
-
-# Without --fork, a plain rebase replays everything since the merge base, which
-# re-applies a squash-merged parent's commits and conflicts. --fork names the
-# old base so its commits are dropped via git rebase --onto.
+_fork_oid=""
 if [[ -n "$_fork" ]]; then
   _fork_oid=$(_resolve_fork_oid \
     "$_base_remote" "$_base_remote_url" "$_fork")
@@ -362,6 +375,18 @@ if [[ -n "$_fork" ]]; then
     oid:*) _fork_display=$_fork_oid ;;
     *) _fork_display="$_base_remote/$_fork" ;;
   esac
+fi
+_refuse_edited_merge
+_checkout_head "$_head" "$_head_oid"
+if [[ "$_dry_run" != 1 ]]; then
+  _require_local_head_state "$_head_oid" checkout
+fi
+_require_expected_topology
+
+# Without --fork, a plain rebase replays everything since the merge base, which
+# re-applies a squash-merged parent's commits and conflicts. --fork names the
+# old base so its commits are dropped via git rebase --onto.
+if [[ -n "$_fork" ]]; then
   gt_say "rebasing $_head onto $_onto_display ($_onto_oid)," \
     "dropping commits up to $_fork_display ($_fork_oid)"
   if [[ "$_dry_run" != 1 ]]; then

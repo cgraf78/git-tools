@@ -708,6 +708,160 @@ else
   _fail "fork rebases the child onto the squashed base"
 fi
 
+# A rebase leaves merge commits out. What was edited in one must not vanish, and
+# a refusal changes nothing, not even the checked-out branch. The child merges
+# the newer base, as GitHub's "Update branch" does; $1 is an edit made in it, in
+# the file $2 (the child's own if not given).
+_init_merged_child() {
+  _init_squash_repo "$merge_repo" "$merge_remote"
+  _commit_file "$merge_repo" other.txt other "main moves"
+  git -C "$merge_repo" push --quiet origin main
+  git -C "$merge_repo" switch --quiet child
+  git -C "$merge_repo" merge --quiet --no-commit -X theirs main >/dev/null 2>&1
+  [[ -z "$1" ]] || printf '%s\n' "$1" >"$merge_repo/${2:-child.txt}"
+  git -C "$merge_repo" commit -qam "merge main"
+  git -C "$merge_repo" push --quiet origin child
+  git -C "$merge_repo" switch --quiet main
+}
+merge_repo=$(_tmpdir)
+merge_remote=$(_tmpdir)
+_init_merged_child adapted
+merge_oid=$(git -C "$merge_repo" rev-parse child)
+if git -C "$merge_repo" merge-tree --write-tree main child >/dev/null 2>&1; then
+  for merge_mode in "" --dry-run; do
+    merge_log=$(_tmpdir)/gh.log
+    merge_rc=0
+    result=$(GH_LOG="$merge_log" PATH="$bin_dir:$PATH" _pr_restack "$merge_repo" 2 \
+      --base main --fork parent $merge_mode 2>&1) || merge_rc=$?
+    _assert_eq "refuses to drop edits made in a merge commit (${merge_mode:-real run})" 1 "$merge_rc"
+    _assert_contains "names the merge commit with edits (${merge_mode:-real run})" \
+      "contains merge commit $merge_oid with edits of its own" "$result"
+    _assert_eq "a refused merge changes nothing (${merge_mode:-real run})" \
+      "main $merge_oid $merge_oid " \
+      "$(git -C "$merge_repo" branch --show-current) $(git -C "$merge_repo" rev-parse child) $(git -C "$merge_remote" rev-parse child) $(cat "$merge_log" 2>/dev/null)"
+  done
+  # The parent's commit conflicts, and --fork drops it. So the rebase would not
+  # stop at that conflict again, and its resolution would vanish.
+  merge_repo=$(_tmpdir)
+  merge_remote=$(_tmpdir)
+  _init_merged_child "squashed for the child" parent.txt
+  merge_rc=0
+  result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" _pr_restack "$merge_repo" 2 \
+    --base main --fork parent 2>&1) || merge_rc=$?
+  _assert_eq "refuses to drop the resolution of a conflict with the old base" \
+    "1 squashed for the child" "$merge_rc $(git -C "$merge_remote" show child:parent.txt)"
+  # The parent resolved it in the same way and went on, so nothing is lost.
+  git -C "$merge_repo" switch --quiet parent
+  _commit_file "$merge_repo" parent.txt "squashed for the child" "resolve"
+  _commit_file "$merge_repo" parent.txt "newer" "go on"
+  git -C "$merge_repo" push --quiet origin parent
+  git -C "$merge_repo" switch --quiet main
+  merge_rc=0
+  result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" _pr_restack "$merge_repo" 2 \
+    --base main --fork parent 2>&1) || merge_rc=$?
+  _assert_eq "restacks when the old base resolved the conflict in the same way" \
+    "0 squashed" "$merge_rc $(git -C "$merge_remote" show child:parent.txt)"
+  # Parent and child both add to one file, the base too, and both resolve that in
+  # the same way. The child's file never equals one of the parent's.
+  _init_log_child() {
+    merge_repo=$(_tmpdir)
+    merge_remote=$(_tmpdir)
+    _init_squash_repo "$merge_repo" "$merge_remote"
+    git -C "$merge_repo" switch --quiet parent
+    _commit_file "$merge_repo" log $'P\nold' "log parent"
+    git -C "$merge_repo" switch --quiet child
+    git -C "$merge_repo" merge --quiet --no-edit parent >/dev/null 2>&1
+    _commit_file "$merge_repo" log $'C\nP\nold' "log child"
+    git -C "$merge_repo" switch --quiet main
+    _commit_file "$merge_repo" log $'M\nold' "log main"
+    for merge_branch in parent child; do
+      git -C "$merge_repo" switch --quiet "$merge_branch"
+      git -C "$merge_repo" merge --quiet main >/dev/null 2>&1 || true
+      case "$merge_branch" in
+        parent) printf 'P\nM\nold\n' >"$merge_repo/log" ;;
+        child) printf '%b' "$1" >"$merge_repo/log" ;;
+      esac
+      printf 'squashed\n' >"$merge_repo/parent.txt"
+      git -C "$merge_repo" add -A
+      git -C "$merge_repo" commit -qm "merge main into $merge_branch"
+    done
+    git -C "$merge_repo" switch --quiet main
+  }
+  _init_log_child 'C\nP\nM\nold\n'
+  git -C "$merge_repo" merge --quiet --squash parent >/dev/null 2>&1
+  git -C "$merge_repo" commit -qm "squash parent"
+  git -C "$merge_repo" push --quiet origin main parent child
+  merge_rc=0
+  result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" _pr_restack "$merge_repo" 2 \
+    --base main --fork parent 2>&1) || merge_rc=$?
+  _assert_eq "restacks when both resolved a conflict in the same way in a shared file" \
+    "0 C P M old" \
+    "$merge_rc $(git -C "$merge_remote" show child:log | tr '\n' ' ' | sed 's/ $//')"
+  # The child resolved it in its own way, and a later commit took the parent's.
+  _init_log_child 'C\nM\nP\nold\n'
+  git -C "$merge_repo" switch --quiet child
+  _commit_file "$merge_repo" log $'P\nM\nold' "take the parent's version"
+  git -C "$merge_repo" switch --quiet main
+  git -C "$merge_repo" merge --quiet --squash parent >/dev/null 2>&1
+  git -C "$merge_repo" commit -qm "squash parent"
+  git -C "$merge_repo" push --quiet origin main parent child
+  # A dry run shows the refusals and leaves out the rebase itself, which stops at
+  # the conflict of the child's own commit, as it always did.
+  merge_rc=0
+  result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" _pr_restack "$merge_repo" 2 \
+    --base main --fork parent --dry-run 2>&1) || merge_rc=$?
+  _assert_eq "a branch that ends with the base's file loses nothing" 0 "$merge_rc"
+  # The same loss where the base renamed the file that conflicts.
+  merge_repo=$(_tmpdir)
+  merge_remote=$(_tmpdir)
+  _init_squash_repo "$merge_repo" "$merge_remote"
+  git -C "$merge_repo" switch --quiet -C old-base parent
+  _commit_file "$merge_repo" name.txt "$(printf 'v1\n%s' "$(seq 9)")" "add name"
+  git -C "$merge_repo" switch --quiet -C main
+  git -C "$merge_repo" switch --quiet -C parent
+  _commit_file "$merge_repo" name.txt "$(printf 'parent\n%s' "$(seq 9)")" "edit name"
+  git -C "$merge_repo" switch --quiet -C child
+  _commit_file "$merge_repo" child.txt child child
+  git -C "$merge_repo" switch --quiet main
+  git -C "$merge_repo" mv name.txt renamed.txt
+  _commit_file "$merge_repo" renamed.txt "$(printf 'main\n%s' "$(seq 9)")" "rename it"
+  git -C "$merge_repo" switch --quiet child
+  git -C "$merge_repo" merge --quiet main >/dev/null 2>&1 || true
+  printf 'both, for the child\n%s\n' "$(seq 9)" >"$merge_repo/renamed.txt"
+  git -C "$merge_repo" add -A
+  git -C "$merge_repo" commit -qm "merge main and resolve"
+  git -C "$merge_repo" switch --quiet main
+  _commit_file "$merge_repo" renamed.txt "$(printf 'both\n%s' "$(seq 9)")" "squash parent"
+  git -C "$merge_repo" push --quiet --force origin main parent child
+  merge_oid=$(git -C "$merge_repo" rev-parse child)
+  merge_rc=0
+  result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" _pr_restack "$merge_repo" 2 \
+    --base main --fork parent 2>&1) || merge_rc=$?
+  _assert_eq "refuses to drop the resolution of a conflict in a renamed file" \
+    "1 $merge_oid" "$merge_rc $(git -C "$merge_remote" rev-parse child)"
+  # The parent landed with a merge commit, so its commits are in the base and the
+  # rebase replays them no more, also without --fork.
+  _init_log_child 'C needs this\nP\nM\nold\n'
+  git -C "$merge_repo" merge --quiet --no-ff --no-edit parent >/dev/null 2>&1
+  git -C "$merge_repo" push --quiet origin main parent child
+  merge_oid=$(git -C "$merge_repo" rev-parse child)
+  merge_rc=0
+  result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" _pr_restack "$merge_repo" 2 \
+    --base main 2>&1) || merge_rc=$?
+  _assert_eq "refuses to drop a resolution after the parent landed with a merge commit" \
+    "1 $merge_oid" "$merge_rc $(git -C "$merge_remote" rev-parse child)"
+else
+  _pass "edits in a merge commit (skipped: Git before 2.38 cannot tell)"
+fi
+merge_repo=$(_tmpdir)
+merge_remote=$(_tmpdir)
+_init_merged_child ""
+merge_rc=0
+result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" _pr_restack "$merge_repo" 2 \
+  --base main --fork parent 2>&1) || merge_rc=$?
+_assert_eq "still restacks a child that only merged its base" "0 child squashed other" \
+  "$merge_rc $(git -C "$merge_remote" show child:child.txt) $(git -C "$merge_remote" show child:parent.txt) $(git -C "$merge_remote" show child:other.txt)"
+
 repo_same_name_fork=$(_tmpdir)
 remote_same_name_base=$(_tmpdir)
 remote_same_name_head=$(_tmpdir)

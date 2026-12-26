@@ -377,6 +377,15 @@ rewrites and uses an explicit lease. Missing heads, multiple push URLs,
 ambiguous remotes, rewrite mismatches, and concurrent updates fail closed.
 After pushing, GitHub must report the exact local rewritten OID before the
 command edits the PR base.
+
+A rebase leaves merge commits out. The command refuses, before it changes
+anything, when a merge commit of the PR holds edits of its own, such as a call
+adapted to a renamed function. Plain merges of the base are rebased as usual, and
+so are merges that only resolve conflicts, because the rebase stops at the same
+conflict again. It does not when it leaves out the conflicting commits, such as
+those of a parent that has landed; then the command refuses as well, unless the
+parent resolved the conflict in the same way. Git before 2.38 cannot tell these
+apart; there the command only prints a note.
 The checked-out PR branch, `HEAD`, worktree cleanliness, and expected OID are
 revalidated after checkout and immediately before rebase and push. The push
 source is the captured immutable OID, so checkout hooks or concurrent local ref
@@ -1042,7 +1051,8 @@ git absorb-and-rebase --base origin/main
 The command only operates on staged changes. It refuses dirty-but-unstaged
 changes when nothing is staged, refuses active rebase/merge/cherry-pick/revert
 states, and rolls back partial fixup generation if `git absorb` leaves staged
-changes behind.
+changes behind. The rebase leaves merge commits out, so the command also refuses
+when one of them holds edits of its own, and names the `--base` that keeps them.
 
 ## Interactive shell workflows
 

@@ -229,6 +229,97 @@ else
   result=$(git -C "$partial_repo" diff --cached --name-only)
   expected="$(printf 'app.txt\nnew.txt')"
   _assert_eq "keeps original staged changes after rollback" "$expected" "$result"
+
+  # A rebase leaves merge commits out. What was edited in one must not vanish.
+  merge_repo=$(_tmpdir)
+  _git_init "$merge_repo"
+  _commit_file "$merge_repo" README.md base base
+  git -C "$merge_repo" switch --quiet -c topic
+  _commit_file "$merge_repo" app.txt alpha "add app"
+  git -C "$merge_repo" switch --quiet main
+  _commit_file "$merge_repo" other.txt other "main moves"
+  git -C "$merge_repo" switch --quiet topic
+  git -C "$merge_repo" merge --quiet --no-commit main >/dev/null 2>&1
+  printf 'adapted\n' >"$merge_repo/glue.txt"
+  git -C "$merge_repo" add glue.txt
+  git -C "$merge_repo" commit -qm "merge main and adapt"
+  merge_oid=$(git -C "$merge_repo" rev-parse HEAD)
+  _commit_file "$merge_repo" later.txt later "add later"
+  merge_head=$(git -C "$merge_repo" rev-parse HEAD)
+  if git -C "$merge_repo" merge-tree --write-tree main topic >/dev/null 2>&1; then
+    printf 'later fixed\n' >"$merge_repo/later.txt"
+    git -C "$merge_repo" add later.txt
+    merge_rc=0
+    result=$(git -C "$merge_repo" absorb-and-rebase --base main 2>&1) || merge_rc=$?
+    _assert_eq "refuses to drop edits made in a merge commit" 2 "$merge_rc"
+    _assert_contains "names the merge commit with edits" \
+      "merge commit $merge_oid holds edits of its own" "$result"
+    _assert_contains "gives the command that keeps those edits" \
+      "run: git absorb-and-rebase --base $merge_oid" "$result"
+    _assert_eq "a refused merge leaves the branch as it was" "$merge_head" \
+      "$(git -C "$merge_repo" rev-parse HEAD)"
+    _assert_eq "a refused merge leaves the fixes staged" later.txt \
+      "$(git -C "$merge_repo" diff --cached --name-only)"
+    git -C "$merge_repo" restore --staged --worktree later.txt
+    # Only behind the newest merge are no commits of main left to copy.
+    git -C "$merge_repo" switch --quiet -c twice "$merge_oid"
+    git -C "$merge_repo" switch --quiet main
+    _commit_file "$merge_repo" newer.txt newer "main moves again"
+    git -C "$merge_repo" switch --quiet twice
+    git -C "$merge_repo" merge --quiet --no-edit main >/dev/null 2>&1
+    newest_merge=$(git -C "$merge_repo" rev-parse HEAD)
+    printf 'fixed\n' >"$merge_repo/app.txt"
+    git -C "$merge_repo" add app.txt
+    result=$(git -C "$merge_repo" absorb-and-rebase --base main~1 2>&1 || true)
+    _assert_contains "gives no command when there is no commit after the merge" \
+      "make a new commit of the staged changes" "$result"
+    git -C "$merge_repo" restore --staged --worktree app.txt
+    _commit_file "$merge_repo" last.txt last "add last"
+    printf 'last fixed\n' >"$merge_repo/last.txt"
+    git -C "$merge_repo" add last.txt
+    result=$(git -C "$merge_repo" absorb-and-rebase --base main~1 2>&1 || true)
+    _assert_contains "gives the command for the newest merge" \
+      "run: git absorb-and-rebase --base $newest_merge" "$result"
+    # A rebase that is set to keep merges loses nothing, unless an older fixup
+    # changes a commit before the merge, so that the merge is made anew.
+    git -C "$merge_repo" switch --quiet -c older-fixup
+    git -C "$merge_repo" restore --staged --worktree last.txt
+    printf 'alpha fixed\n' >"$merge_repo/app.txt"
+    git -C "$merge_repo" commit -qam "fixup! add app"
+    printf 'last fixed\n' >"$merge_repo/last.txt"
+    git -C "$merge_repo" add last.txt
+    merge_rc=0
+    result=$(git -C "$merge_repo" -c rebase.rebaseMerges=true \
+      absorb-and-rebase --base main~1 2>&1) || merge_rc=$?
+    _assert_eq "refuses when an older fixup would make a kept merge anew" "2 adapted" \
+      "$merge_rc $(git -C "$merge_repo" show HEAD:glue.txt)"
+    git -C "$merge_repo" switch --quiet twice
+    merge_rc=0
+    result=$(git -C "$merge_repo" -c rebase.rebaseMerges=true \
+      absorb-and-rebase --base main~1 2>&1) || merge_rc=$?
+    _assert_eq "absorbs when the rebase keeps merges" "0 last fixed adapted" \
+      "$merge_rc $(git -C "$merge_repo" show HEAD:last.txt) $(git -C "$merge_repo" show HEAD:glue.txt)"
+    git -C "$merge_repo" switch --quiet topic
+  else
+    _pass "edits in a merge commit (skipped: Git before 2.38 cannot tell)"
+  fi
+  # After that merge there is nothing to lose.
+  printf 'later fixed\n' >"$merge_repo/later.txt"
+  git -C "$merge_repo" add later.txt
+  merge_rc=0
+  result=$(git -C "$merge_repo" absorb-and-rebase --base "$merge_oid" 2>&1) || merge_rc=$?
+  _assert_eq "absorbs into commits after an edited merge" "0 later fixed adapted" \
+    "$merge_rc $(git -C "$merge_repo" show HEAD:later.txt) $(git -C "$merge_repo" show HEAD:glue.txt)"
+  # A merge that is only a merge loses nothing.
+  git -C "$merge_repo" reset -q --hard "$merge_oid^1"
+  git -C "$merge_repo" merge --quiet --no-edit "$merge_oid^2" >/dev/null 2>&1
+  _commit_file "$merge_repo" later.txt later "add later"
+  printf 'later fixed\n' >"$merge_repo/later.txt"
+  git -C "$merge_repo" add later.txt
+  merge_rc=0
+  result=$(git -C "$merge_repo" absorb-and-rebase --base "$merge_oid^2" 2>&1) || merge_rc=$?
+  _assert_eq "still rebases over a merge without edits" "0 later fixed alpha other" \
+    "$merge_rc $(git -C "$merge_repo" show HEAD:later.txt) $(git -C "$merge_repo" show HEAD:app.txt) $(git -C "$merge_repo" show HEAD:other.txt)"
 fi
 
 if ((_failures > 0)); then

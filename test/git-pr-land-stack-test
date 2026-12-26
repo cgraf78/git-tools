@@ -153,7 +153,8 @@ _write_tool_stubs() {
 #!/usr/bin/env bash
 set -euo pipefail
 topology_state=${STACK_TOPOLOGY_STATE:-${STACK_LOG}.topology}
-rm -f "$topology_state.1" "$topology_state.2" "$topology_state.3"
+rm -f "$topology_state.1" "$topology_state.2" "$topology_state.3" \
+  "$topology_state.2.base" "$topology_state.3.base"
 oid_a=$(git rev-parse refs/heads/feature/a)
 oid_b=$(git rev-parse refs/heads/feature/b)
 oid_c=$(git rev-parse refs/heads/feature/c)
@@ -162,6 +163,9 @@ case "${STACK_CASE:-ready}" in
     printf 'pr\t0\t1\tmain\tfeature/a\ttrue\tready\tpass\thttps://github.test/example/repo/pull/1\t%s\texample/repo\tfalse\n' "$oid_a"
     printf 'pr\t1\t2\tfeature/a\tfeature/b\ttrue\tready\tpass\thttps://github.test/example/repo/pull/2\t%s\texample/repo\tfalse\n' "$oid_b"
     printf 'pr\t2\t3\tfeature/b\tfeature/c\ttrue\tready\tpass\thttps://github.test/example/repo/pull/3\t%s\texample/repo\tfalse\n' "$oid_c"
+    ;;
+  child-only)
+    printf 'pr\t0\t2\tfeature/a\tfeature/b\ttrue\tready\tpass\thttps://github.test/example/repo/pull/2\t%s\texample/repo\tfalse\n' "$oid_b"
     ;;
   blocked)
     printf 'pr\t0\t1\tmain\tfeature/a\ttrue\tready\tpass\thttps://github.test/example/repo/pull/1\t%s\texample/repo\tfalse\n' "$oid_a"
@@ -181,6 +185,16 @@ printf 'land %s\n' "$*" >>"${STACK_LOG:?}"
 number=${1##*/}
 if [[ -n "${STACK_DRIFT_AFTER_LAND:-}" && "$number" == 1 ]]; then
   : >"$STACK_DRIFT_AFTER_LAND"
+fi
+# STACK_LAND_FAIL: the landing fails, `merged` after the merge or `open` before.
+if [[ -n "${STACK_LAND_FAIL:-}" ]]; then
+  [[ "$STACK_LAND_FAIL" != merged ]] || : >"${GH_MERGED_DIR:?}/$number"
+  exit 1
+fi
+# STACK_AUTO_DELETE=1: GitHub deletes the landed head branch and moves the open
+# pull request that is based on it. The marker is the one `gh pr edit` sets.
+if [[ "${STACK_AUTO_DELETE:-0}" == 1 && " $* " != *" --dry-run "* ]]; then
+  : >"${STACK_TOPOLOGY_STATE:-${STACK_LOG}.topology}.$((number + 1)).base"
 fi
 EOF
 
@@ -314,6 +328,18 @@ if [[ "$1 $2" == "pr list" && "${GH_STACK_CASE:-}" == inventory-overflow ]]; the
   done
   exit 0
 fi
+# GH_MERGED_HEAD: `<branch> <object ID>` of merged pull request 1 into main.
+if [[ "$1 $2" == "pr list" && " $* " == *" --state merged "* ]]; then
+  printf 'merged-list\n' >>"${STACK_LOG:?}"
+  # GH_MERGED_INTO: a base branch that pull request 9 was merged into.
+  if [[ " $* " == *" --base "* ]]; then
+    [[ " $* " != *" --base ${GH_MERGED_INTO:-none} "* ]] || printf '9\n'
+    exit 0
+  fi
+  [[ " $* " != *" --head ${GH_MERGED_HEAD%% *} "* ]] ||
+    printf '1\tmain\t%s\n' "${GH_MERGED_HEAD#* }"
+  exit 0
+fi
 if [[ "$1 $2" == "pr list" ]]; then
   exit 0
 fi
@@ -339,7 +365,11 @@ if [[ "$1 $2" == "pr view" ]]; then
     2)
       base=feature/a
       topology_state=${STACK_TOPOLOGY_STATE:-${STACK_LOG}.topology}
-      [[ ! -e "$topology_state.2" ]] || base=main
+      [[ ! -e "$topology_state.2.base" ]] || base=main
+      if [[ -e "${STACK_LOG:-}.late" ]]; then
+        rm -f "$STACK_LOG.late"
+        base=feature/a
+      fi
       if [[ -n "${STACK_DRIFT_AFTER_LAND:-}" && -e "$STACK_DRIFT_AFTER_LAND" ]]; then
         base=release
       fi
@@ -353,7 +383,7 @@ if [[ "$1 $2" == "pr view" ]]; then
     3)
       base=feature/b
       topology_state=${STACK_TOPOLOGY_STATE:-${STACK_LOG}.topology}
-      [[ ! -e "$topology_state.3" ]] || base=main
+      [[ ! -e "$topology_state.3.base" ]] || base=main
       oid=$(git rev-parse refs/heads/feature/c)
       printf '3\t%s\tfalse\t%s\tfeature/c\t%s\t%s\texample/repo\tfalse\thttps://github.test/example/repo/pull/3\tGrandchild PR\n' "$state" "$merge_state" "$oid" "$base"
       ;;
@@ -405,6 +435,21 @@ if [[ "$1 $2" == "pr checks" ]]; then
       printf 'none\n'
       ;;
   esac
+  exit 0
+fi
+# `git pr-land-stack` moves the child of a landed parent. GH_EDIT_CASE: `fail`
+# changes nothing and exits 1; `beaten` exits 1 because GitHub was faster.
+if [[ "$1 $2" == "pr edit" ]]; then
+  [[ "$4 $5" == "--base main" ]] || {
+    printf 'unexpected pr edit: %s\n' "$*" >&2
+    exit 99
+  }
+  printf 'edit %s\n' "$3" >>"${STACK_LOG:?}"
+  [[ "${GH_EDIT_CASE:-}" != fail ]] || exit 1
+  : >"${STACK_TOPOLOGY_STATE:-${STACK_LOG}.topology}.$3.base"
+  [[ "${GH_EDIT_CASE:-}" != beaten ]] || exit 1
+  # `late`: the first read after the edit still shows the old base.
+  [[ "${GH_EDIT_CASE:-}" != late ]] || : >"${STACK_LOG:?}.late"
   exit 0
 fi
 # Only the real `git pr-land` merges; the stub never calls gh.
@@ -578,6 +623,85 @@ _assert_contains "post-parent topology drift reports rejection" \
 _assert_eq "post-parent topology drift stops before child restack" \
   $'land https://github.test/example/repo/pull/1 --method squash --keep-branch --expect-topology 1\tfeature/a\t'"$drift_parent_oid"$'\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/1' \
   "$(cat "$drift_parent_log")"
+
+# GitHub's "Automatically delete head branches" moves the open child of a landed
+# parent by itself. That is not drift: the stack still lands completely, and the
+# children need no edit.
+moved_log=$(_tmpdir)/stack.log
+moved_rc=0
+moved_output=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" \
+  STACK_LOG="$moved_log" STACK_AUTO_DELETE=1 \
+  _pr_land_stack "$repo" 1 2>&1) || moved_rc=$?
+_assert_eq "children moved by GitHub: the stack lands" 0 "$moved_rc"
+_assert_eq "children moved by GitHub: lands and restacks each in order, without an edit" \
+  $'land 1\nrestack 2\nland 2\nrestack 3\nland 3' \
+  "$(sed -nE 's,^(land|restack|edit) (https://[^ ]*/)?([0-9]+).*,\1 \3,p' "$moved_log")"
+_assert_contains "children moved by GitHub: reports completion" \
+  "landed stack rooted at PR #1" "$moved_output"
+
+# GitHub can also win the race between the read and the edit, which then fails.
+beaten_log=$(_tmpdir)/stack.log
+beaten_rc=0
+beaten_output=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" \
+  STACK_LOG="$beaten_log" GH_EDIT_CASE=beaten \
+  _pr_land_stack "$repo" 1 2>&1) || beaten_rc=$?
+_assert_eq "a child GitHub moved during the edit: the stack lands" 0 "$beaten_rc"
+_assert_contains "a child GitHub moved during the edit: reports completion" \
+  "landed stack rooted at PR #1" "$beaten_output"
+
+late_log=$(_tmpdir)/stack.log
+late_rc=0
+_unused=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" \
+  STACK_LOG="$late_log" GH_EDIT_CASE=late GIT_TOOLS_TEST_PR_MOVE_PAUSE=0 \
+  _pr_land_stack "$repo" 1 2>&1) || late_rc=$?
+_assert_eq "an outdated read after the edit: the stack lands" 0 "$late_rc"
+
+# A child that stays on the landed parent's branch must not be restacked or
+# landed there.
+stuck_log=$(_tmpdir)/stack.log
+stuck_rc=0
+stuck_output=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" \
+  STACK_LOG="$stuck_log" GH_EDIT_CASE=fail GIT_TOOLS_TEST_PR_MOVE_PAUSE=0 \
+  _pr_land_stack "$repo" 1 2>&1) || stuck_rc=$?
+_assert_eq "a child that cannot be moved: exits nonzero" 1 "$stuck_rc"
+_assert_contains "a child that cannot be moved: says what is left to do" \
+  "PR #2 was not moved from feature/a to main; its parent has landed, so move it before landing it" \
+  "$stuck_output"
+_assert_contains "a child that cannot be moved: gives the command" \
+  "next: gh pr edit 2 --base main -R github.test/example/repo" "$stuck_output"
+_assert_eq "a child that cannot be moved: stops before its restack" \
+  $'land 1\nedit 2' \
+  "$(sed -nE 's,^(land|restack|edit) (https://[^ ]*/)?([0-9]+).*,\1 \3,p' "$stuck_log")"
+
+# `git pr-land` can fail after the merge (its base sync, say). The child still
+# moves, so that a second run does not land it on the dead parent branch.
+half_log=$(_tmpdir)/stack.log
+half_merged=$(_tmpdir)
+half_rc=0
+half_output=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" \
+  STACK_LOG="$half_log" STACK_LAND_FAIL=merged GH_MERGED_DIR="$half_merged" \
+  _pr_land_stack "$repo" 1 2>&1) || half_rc=$?
+_assert_eq "a landing that fails after the merge: keeps its exit status" 1 "$half_rc"
+_assert_eq "a landing that fails after the merge: moves the child and stops" \
+  $'land 1\nedit 2' \
+  "$(sed -nE 's,^(land|restack|edit) (https://[^ ]*/)?([0-9]+).*,\1 \3,p' "$half_log")"
+_assert_not_contains "a landing that fails after the merge: is not complete" \
+  "landed stack" "$half_output"
+dry_half_log=$(_tmpdir)/stack.log
+_unused=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" \
+  STACK_LOG="$dry_half_log" STACK_LAND_FAIL=merged GH_MERGED_DIR="$half_merged" \
+  _pr_land_stack "$repo" 1 --dry-run 2>&1)
+_assert_not_contains "a dry run whose landing fails moves nothing" edit \
+  "$(cat "$dry_half_log")"
+unmerged_log=$(_tmpdir)/stack.log
+unmerged_rc=0
+_unused=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" \
+  STACK_LOG="$unmerged_log" STACK_LAND_FAIL=open GH_MERGED_DIR="$(_tmpdir)" \
+  _pr_land_stack "$repo" 1 2>&1) || unmerged_rc=$?
+_assert_eq "a landing that fails before the merge: exits nonzero" 1 "$unmerged_rc"
+_assert_eq "a landing that fails before the merge: leaves the child alone" \
+  "land 1" \
+  "$(sed -nE 's,^(land|restack|edit) (https://[^ ]*/)?([0-9]+).*,\1 \3,p' "$unmerged_log")"
 
 drift_wait_log=$(_tmpdir)/stack.log
 drift_wait_count=$(_tmpdir)/view-count
@@ -1094,10 +1218,12 @@ expected_new_oid_c=$(git -C "$repo" rev-parse refs/heads/feature/c)
 expected="$(
   cat <<'EOF'
 land https://github.test/example/repo/pull/1 --method squash --keep-branch --expect-topology 1	feature/a	@OID_A@	main	example/repo	false	https://github.test/example/repo/pull/1
-restack https://github.test/example/repo/pull/2 --base main --fork oid:@OID_A@ --expect-topology 2	feature/b	@OID_B@	feature/a	example/repo	false	https://github.test/example/repo/pull/2
+edit 2
+restack https://github.test/example/repo/pull/2 --base main --fork oid:@OID_A@ --expect-topology 2	feature/b	@OID_B@	main	example/repo	false	https://github.test/example/repo/pull/2
 checks pr checks https://github.test/example/repo/pull/2 --json bucket --jq [.[].bucket] as $buckets | if any($buckets[]; . != "pass" and . != "skipping" and . != "fail" and . != "cancel" and . != "pending") then error("unknown check bucket") elif ($buckets | length) == 0 then "none" elif any($buckets[]; . == "fail" or . == "cancel") then "fail" elif any($buckets[]; . == "pending") then "pending" else "pass" end --repo github.test/example/repo
 land https://github.test/example/repo/pull/2 --method squash --keep-branch --expect-topology 2	feature/b	@NEW_OID_B@	main	example/repo	false	https://github.test/example/repo/pull/2
-restack https://github.test/example/repo/pull/3 --base main --fork oid:@OID_B@ --expect-topology 3	feature/c	@OID_C@	feature/b	example/repo	false	https://github.test/example/repo/pull/3
+edit 3
+restack https://github.test/example/repo/pull/3 --base main --fork oid:@OID_B@ --expect-topology 3	feature/c	@OID_C@	main	example/repo	false	https://github.test/example/repo/pull/3
 checks pr checks https://github.test/example/repo/pull/3 --json bucket --jq [.[].bucket] as $buckets | if any($buckets[]; . != "pass" and . != "skipping" and . != "fail" and . != "cancel" and . != "pending") then error("unknown check bucket") elif ($buckets | length) == 0 then "none" elif any($buckets[]; . == "fail" or . == "cancel") then "fail" elif any($buckets[]; . == "pending") then "pending" else "pass" end --repo github.test/example/repo
 land https://github.test/example/repo/pull/3 --method squash --expect-topology 3	feature/c	@NEW_OID_C@	main	example/repo	false	https://github.test/example/repo/pull/3
 EOF
@@ -1368,6 +1494,54 @@ for publish_number in 1 2 3; do
     "$(cat "$publish_xdg/git-tools/pr-watch/done/example_repo_$publish_number" 2>/dev/null)"
 done
 _assert_not_contains "publish: no PR needs a follow-up" "next:" "$publish_output"
+
+# What is left when a run stops before the child moved: the root of the next stack
+# targets the branch of a merged pull request. Landing it there loses it.
+dead_repo=$(_tmpdir)
+dead_remote=$(_tmpdir)
+_git_init "$dead_repo"
+git init -q --bare "$dead_remote"
+_add_github_remote "$dead_repo" origin "$dead_remote"
+git -C "$dead_repo" branch feature/a
+git -C "$dead_repo" branch feature/b
+git -C "$dead_repo" branch feature/c
+git -C "$dead_repo" push --quiet origin main feature/a feature/b
+dead_oid=$(git -C "$dead_repo" rev-parse feature/a)
+for dead_mode in "" --dry-run; do
+  dead_log=$(_tmpdir)/stack.log
+  dead_rc=0
+  dead_output=$(PATH="$publish_bin:$bin_dir:$PATH" STACK_FAKE_GIT="$bin_dir/git" \
+    GIT_TOOLS_TOOL_DIR="$bin_dir" \
+    STACK_LOG="$dead_log" STACK_CASE=child-only GH_MERGED_HEAD="feature/a $dead_oid" \
+    _pr_land_stack "$dead_repo" 2 $dead_mode 2>&1) || dead_rc=$?
+  _assert_eq "a root on a merged branch is refused (${dead_mode:-real run})" 1 "$dead_rc"
+  _assert_contains "a root on a merged branch gives the command (${dead_mode:-real run})" \
+    "first run: gh pr edit 2 --base main -R github.test/example/repo" "$dead_output"
+  _assert_eq "a root on a merged branch: nothing lands (${dead_mode:-real run})" \
+    $'merged-list\nmerged-list' "$(cat "$dead_log")"
+done
+# A long-lived branch looks the same right after it was merged elsewhere, but it
+# has received pull requests before.
+long_log=$(_tmpdir)/stack.log
+_unused=$(PATH="$publish_bin:$bin_dir:$PATH" STACK_FAKE_GIT="$bin_dir/git" \
+  GIT_TOOLS_TOOL_DIR="$bin_dir" STACK_LOG="$long_log" STACK_CASE=child-only \
+  GH_MERGED_HEAD="feature/a $dead_oid" GH_MERGED_INTO=feature/a \
+  _pr_land_stack "$dead_repo" 2 2>&1)
+_assert_contains "a long-lived root branch that was just merged elsewhere still lands" \
+  "land https://github.test/example/repo/pull/2" "$(cat "$long_log")"
+# A branch that moved on since its merge is in use, and so is one that never
+# merged. The usual root, the default branch, costs no request.
+for dead_case in "moved:feature/a 3333333333333333333333333333333333333333" "never merged:other $dead_oid"; do
+  dead_log=$(_tmpdir)/stack.log
+  _unused=$(PATH="$publish_bin:$bin_dir:$PATH" STACK_FAKE_GIT="$bin_dir/git" \
+    GIT_TOOLS_TOOL_DIR="$bin_dir" \
+    STACK_LOG="$dead_log" STACK_CASE=child-only GH_MERGED_HEAD="${dead_case#*:}" \
+    _pr_land_stack "$dead_repo" 2 2>&1)
+  _assert_contains "a root branch that is in use still lands (${dead_case%%:*})" \
+    "land https://github.test/example/repo/pull/2" "$(cat "$dead_log")"
+done
+_assert_not_contains "a stack on the default branch asks for no merged pull requests" \
+  merged-list "$(cat "$moved_log")"
 
 # The same landing when the token may not read any pull request's checks:
 # git pr-land and the stack's readiness wait judge them through the Actions

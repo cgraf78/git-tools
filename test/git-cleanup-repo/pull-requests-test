@@ -6,6 +6,11 @@
 . "$(dirname "$0")/../lib/clean-env.sh" || exit 1
 set -uo pipefail
 
+# Signal cases below need INT and TERM deliverable; see default-signals.sh.
+# shellcheck source=test/lib/default-signals.sh
+. "$(dirname "$0")/../lib/default-signals.sh" || exit 1
+gt_test_default_signals "${BASH_SOURCE[0]}" "$@"
+
 # shellcheck source=test/git-cleanup-repo/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh" || exit 1
 _fake_github || exit 1
@@ -505,5 +510,180 @@ _assert_contains "a worktree with its own lock held stays" \
 _assert_eq "a busy worktree keeps its branch" busy-merged \
   "$(git -C "$busy_repo" branch --list --format='%(refname:short)' busy-merged)"
 rm -f "$busy_lock"
+
+# --- Lookups side by side ---
+
+if command -v jq >/dev/null 2>&1; then
+  # A clone with four unproven branches: many-1 has an open pull request, many-2
+  # a closed one, many-3 none, and many-4 is unknown to GitHub after its remote
+  # branch went.
+  _many_repo() {
+    local repo number tip
+
+    repo=$(_github_clone) || return 1
+    for number in 1 2 3 4; do
+      git -C "$repo" switch --quiet -c "many-$number" main
+      _commit_file "$repo" "many-$number.txt" "$number" "work $number"
+      tip=$(git -C "$repo" rev-parse HEAD)
+      case "$number" in
+        1) printf '[[%s]]\n' "$(_pr_json 11 open null null many-1)" >"$gh_dir/named-many-1.json" ;;
+        2)
+          printf '[[%s]]\n' "$(_pr_json 12 closed null null many-2)" >"$gh_dir/commits-$tip.json"
+          printf '[[{"sha":"%s"}]]\n' "$tip" >"$gh_dir/members-12.json"
+          ;;
+        4)
+          git -C "$repo" push --quiet -u origin many-4
+          git -C "$repo" push --quiet origin --delete many-4
+          printf '[{"message":"No commit found","status":"422"}]\n' >"$gh_dir/commits-$tip.json.fail"
+          ;;
+      esac
+    done
+    git -C "$repo" switch --quiet main
+    printf '%s\n' "$repo"
+  }
+  many_expected=$'keep-branch\tmany-1\topen-pr\t11
+keep-branch\tmany-2\tclosed-pr\t12
+keep-branch\tmany-3\tmerge-unproven\tno-upstream
+keep-branch\tmany-4\tunpublished\t'
+
+  # This gh runs MANY_HOOK, a script, before it answers.
+  many_bin=$(_tmpdir)
+  cat >"$many_bin/gh" <<'EOF'
+#!/usr/bin/env bash
+. "${MANY_HOOK:?}"
+exec "${MANY_GH:?}" "$@"
+EOF
+  chmod +x "$many_bin/gh"
+  # Becomes the command, so that a background job's process ID is its own.
+  _exec_many_cleanup() {
+    cd "$many_repo" || exit 1
+    export PATH="$many_bin:$PATH" MANY_GH="$gh_bin/gh" MANY_DIR="$many_dir" \
+      MANY_HOOK="$many_dir/hook" FAKE_GH_DIR="$gh_dir" TMPDIR="$many_tmp"
+    exec "$ROOT/bin/git-cleanup-repo" --porcelain "$@"
+  }
+  _many_cleanup() { (_exec_many_cleanup --no-update-base); }
+  many_repo=$(_many_repo)
+
+  # Every first request waits until all four branches have asked, which they only
+  # do side by side. The records keep the order of the branches.
+  many_dir=$(_tmpdir)
+  many_tmp=$(_tmpdir)
+  cat >"$many_dir/hook" <<'EOF'
+case "$*" in
+  */commits/*/pulls*)
+    : >"$MANY_DIR/asked.$$"
+    deadline=$((SECONDS + 60))
+    while asked=("$MANY_DIR"/asked.*) && ((${#asked[@]} < 4 && SECONDS < deadline)); do
+      sleep 0.05
+    done
+    ((${#asked[@]} >= 4)) || : >"$MANY_DIR/alone"
+    ;;
+esac
+EOF
+  result=$(_many_cleanup 2>/dev/null)
+  _assert_eq "lookups side by side: every branch gets its own answer, in order" \
+    "$many_expected" "$result"
+  if [[ -e "$many_dir/alone" ]]; then
+    _fail "lookups side by side: four branches are looked up at the same time"
+  else
+    _pass "lookups side by side: four branches are looked up at the same time"
+  fi
+  _assert_eq "lookups side by side: no temporary files stay" "" \
+    "$(_tool_artifacts "$many_tmp")"
+
+  # A lookup that is killed leaves no answer. That is not "nothing found": the
+  # branch is looked up again. The hook kills its own process group once, and
+  # only if that is not the group of this test.
+  many_dir=$(_tmpdir)
+  # Print the process group of $$. BusyBox `ps` cannot; Linux has /proc.
+  cat >"$many_dir/group" <<'EOF'
+if [[ -r "/proc/$$/stat" ]]; then
+  read -r stat_line <"/proc/$$/stat"
+  read -r _ _ group _ <<<"${stat_line##*) }"
+else
+  group=$(ps -o pgid= -p "$$" | tr -d ' ')
+fi
+EOF
+  cat >"$many_dir/hook" <<'EOF'
+if [[ "$*" == *head=acme:many-1* ]] && mkdir "$MANY_DIR/killed" 2>/dev/null; then
+  . "$MANY_DIR/group"
+  if [[ "$group" =~ ^[1-9][0-9]+$ && "$group" != "$MANY_TEST_GROUP" ]]; then
+    kill -KILL -- "-$group"
+  fi
+  : >"$MANY_DIR/shared-group"
+fi
+EOF
+  # shellcheck source=/dev/null
+  . "$many_dir/group"
+  result=$(MANY_TEST_GROUP=$group _many_cleanup 2>/dev/null)
+  _assert_eq "a killed lookup: its branch is looked up again" "$many_expected" "$result"
+  if [[ -d "$many_dir/killed" && ! -e "$many_dir/shared-group" ]]; then
+    _pass "a killed lookup: each lookup has its own process group"
+  else
+    _fail "a killed lookup: each lookup has its own process group"
+  fi
+
+  # Without a place for the answers the branches are looked up one by one.
+  many_dir=$(_tmpdir)
+  : >"$many_dir/hook"
+  many_tmp="$many_dir/missing"
+  result=$(_many_cleanup 2>/dev/null)
+  _assert_eq "no temporary directory: the decisions stay the same" "$many_expected" "$result"
+
+  # Succeed when a process still runs. A killed one stays as a zombie where
+  # process 1 does not reap orphans, as in the CI containers.
+  _process_runs() {
+    local stat_line
+
+    kill -0 "$1" 2>/dev/null || return 1
+    [[ -d /proc/self ]] || return 0
+    stat_line=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    [[ "${stat_line##*) }" != [ZX]* ]]
+  }
+
+  # A signal ends the command and everything it started, in real and dry runs.
+  # The bounds are generous for slow machines; nothing waits for them otherwise.
+  for many_case in "INT --no-update-base" "TERM --dry-run" "HUP --no-update-base"; do
+    read -r many_signal many_mode <<<"$many_case"
+    if gt_test_signal_ignored "$many_signal"; then
+      _pass "$many_signal during lookups (skipped: ignored at start)"
+      continue
+    fi
+    many_dir=$(_tmpdir)
+    many_tmp=$(_tmpdir)
+    cat >"$many_dir/hook" <<'EOF'
+printf '%s\n' "$$" >"$MANY_DIR/hang.$$"
+exec sleep 120
+EOF
+    # Job control, because a background job of a script ignores SIGINT.
+    set -m
+    _exec_many_cleanup "$many_mode" >"$many_dir/out" 2>/dev/null &
+    many_pid=$!
+    set +m
+    _bg_pids+=("$many_pid")
+    many_deadline=$((SECONDS + 100))
+    while many_hung=("$many_dir"/hang.*) &&
+      ((${#many_hung[@]} < 4 && SECONDS < many_deadline)); do
+      sleep 0.05
+    done
+    kill -s "$many_signal" "$many_pid"
+    many_rc=0
+    wait "$many_pid" 2>/dev/null || many_rc=$?
+    _assert_eq "$many_signal during lookups ($many_mode): ends as the signal does" \
+      "$((128 + $(kill -l "$many_signal")))" "$many_rc"
+    many_left=""
+    for many_file in "${many_hung[@]}"; do
+      ! _process_runs "$(cat "$many_file")" || many_left+=" $(cat "$many_file")"
+    done
+    _assert_eq "$many_signal during lookups ($many_mode): four ran and none stays" \
+      "4:" "${#many_hung[@]}:$many_left"
+    # shellcheck disable=SC2086 # a list of process IDs
+    [[ -z "$many_left" ]] || kill -KILL $many_left 2>/dev/null
+    _assert_eq "$many_signal during lookups ($many_mode): no temporary files stay" "" \
+      "$(_tool_artifacts "$many_tmp")"
+    _assert_eq "$many_signal during lookups ($many_mode): nothing was decided" "" \
+      "$(cat "$many_dir/out")"
+  done
+fi
 
 gt_test_part_finish "$_failures"

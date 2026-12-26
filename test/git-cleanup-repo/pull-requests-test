@@ -630,6 +630,17 @@ EOF
   result=$(_many_cleanup 2>/dev/null)
   _assert_eq "no temporary directory: the decisions stay the same" "$many_expected" "$result"
 
+  # Succeed when a process still runs. A killed one stays as a zombie where
+  # process 1 does not reap orphans, as in the CI containers.
+  _process_runs() {
+    local stat_line
+
+    kill -0 "$1" 2>/dev/null || return 1
+    [[ -d /proc/self ]] || return 0
+    stat_line=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    [[ "${stat_line##*) }" != [ZX]* ]]
+  }
+
   # A signal ends the command and everything it started, in real and dry runs.
   # The bounds are generous for slow machines; nothing waits for them otherwise.
   for many_case in "INT --no-update-base" "TERM --dry-run" "HUP --no-update-base"; do
@@ -662,7 +673,7 @@ EOF
       "$((128 + $(kill -l "$many_signal")))" "$many_rc"
     many_left=""
     for many_file in "${many_hung[@]}"; do
-      ! kill -0 "$(cat "$many_file")" 2>/dev/null || many_left+=" $(cat "$many_file")"
+      ! _process_runs "$(cat "$many_file")" || many_left+=" $(cat "$many_file")"
     done
     _assert_eq "$many_signal during lookups ($many_mode): four ran and none stays" \
       "4:" "${#many_hung[@]}:$many_left"

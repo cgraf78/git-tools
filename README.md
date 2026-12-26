@@ -615,9 +615,11 @@ or whose lookup failed (`pr-unknown`). For a github.com remote, or a host `gh`
 holds a credential for, that means `--gone` deletes nothing it cannot prove
 otherwise while its pull request lookups fail (offline, or logged out of
 github.com; logging out of another host removes its credential, and with it
-the evidence). Without that evidence (no `gh` or
-`jq`, any other host, or `--no-fetch`), `--gone` still deletes such a branch and
-drops its unpushed commits. Symbolic refs under `refs/heads` (an alias such as
+the evidence). It also counts as a failed lookup when a setting hides where a
+github.com remote really goes (`core.sshCommand`, `ssh.variant`, a `GIT_SSH*`
+variable, or an `insteadOf` alias): no lookup is made then, and cleanup says so. Without that
+evidence (no `gh` or `jq`, any other host, or `--no-fetch`), `--gone` still
+deletes such a branch and drops its unpushed commits. Symbolic refs under `refs/heads` (an alias such as
 `master` pointing at `main`) and the branches they point at are never deleted.
 The command deliberately does not run configured fetch or prune mappings;
 refresh other remote-tracking state separately when needed.

@@ -500,7 +500,10 @@ targets and every discovered PR must belong to the current GitHub repository.
 Qualified URLs are retained across stack, land, restack, and readiness polling
 handoffs.
 As each parent lands, the next child is restacked onto the root base branch
-before it is landed. The restack passes the just-landed parent's original head
+before it is landed. The child is first moved to that base on GitHub, unless
+GitHub already did so because the repository deletes the branches of merged pull
+requests. A run that stops later therefore never leaves the child on the landed
+parent's branch. The restack passes the just-landed parent's original head
 OID as `git pr-restack --fork`, so squash-merged parent commits drop out cleanly
 instead of conflicting
 when they are replayed onto the root base. This works for every merge method.
@@ -517,7 +520,12 @@ be mistaken for a base-repository parent. Cycles and ambiguous parents fail
 closed.
 Every land and restack handoff re-reads the live PR and requires its
 mutation-relevant topology to match the expected stack state. Retargeting during
-discovery, a parent action, or readiness polling stops before the next mutation.
+discovery, a parent action, or readiness polling stops before the next mutation,
+except that a landed parent's child may move to the root base.
+A stack whose root targets the unchanged branch of an already merged PR is
+refused with the command that moves it, because landing it there would not reach
+the base its parent went to. A branch that PRs were merged into before, such as a
+long-lived `develop`, is not refused.
 
 ### `git branch-audit`
 
@@ -607,9 +615,11 @@ or whose lookup failed (`pr-unknown`). For a github.com remote, or a host `gh`
 holds a credential for, that means `--gone` deletes nothing it cannot prove
 otherwise while its pull request lookups fail (offline, or logged out of
 github.com; logging out of another host removes its credential, and with it
-the evidence). Without that evidence (no `gh` or
-`jq`, any other host, or `--no-fetch`), `--gone` still deletes such a branch and
-drops its unpushed commits. Symbolic refs under `refs/heads` (an alias such as
+the evidence). It also counts as a failed lookup when a setting hides where a
+github.com remote really goes (`core.sshCommand`, `ssh.variant`, a `GIT_SSH*`
+variable, or an `insteadOf` alias): no lookup is made then, and cleanup says so. Without that
+evidence (no `gh` or `jq`, any other host, or `--no-fetch`), `--gone` still
+deletes such a branch and drops its unpushed commits. Symbolic refs under `refs/heads` (an alias such as
 `master` pointing at `main`) and the branches they point at are never deleted.
 The command deliberately does not run configured fetch or prune mappings;
 refresh other remote-tracking state separately when needed.

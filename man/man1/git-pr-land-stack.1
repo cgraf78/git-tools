@@ -43,7 +43,14 @@ head repository, cross-repository state, and canonical URL before the next
 mutation. A child restack uses the parent's original head OID as its immutable
 fork boundary. The rewritten child OID is accepted only when a fresh PR record
 matches the local branch. Retargeting during discovery, a parent action, or
-readiness polling fails closed.
+readiness polling fails closed, except that a landed parent's child may move to
+the root base: the command moves it there before the restack, unless GitHub
+already did because the repository deletes the branches of merged pull requests.
+.PP
+A stack whose root targets the branch of an already merged pull request is
+refused, because landing it there would not reach the base its parent went to.
+An interrupted run can leave a stack like that. A branch that pull requests were
+merged into before, such as a long-lived development branch, is not refused.
 .PP
 Each parent is landed with
 .B \-\-keep\-branch

@@ -221,6 +221,90 @@ _require_stack_topology() {
     gt_die "PR #${_numbers[$index]} topology changed since stack discovery"
 }
 
+# Refuse a stack whose root targets the branch of a pull request that has merged
+# and has not moved since. It is what an earlier run leaves when it stops between
+# a landing and the move of the child, and landing there would not reach the base
+# the parent went to. A long-lived branch (`develop` right after a release)
+# looks the same, so a branch that pull requests were merged into before is
+# never refused. The default branch and the usual names of one need no request.
+# `git pr-land` does not ask, so it remains the way to land into any branch on
+# purpose.
+_refuse_merged_root_base() {
+  local base="$1" number="${_numbers[0]}" default merged parent parent_base oid
+  local status=0 received
+
+  default=$(gt_default_branch origin) || default=""
+  case "$base" in
+    "$default" | main | master | trunk) return 0 ;;
+  esac
+  merged=$(gt_gh_pr list --state merged --head "$base" --limit 30 \
+    --json number,baseRefName,headRefOid,isCrossRepository \
+    --jq '.[] | select(.isCrossRepository | not) | [.number, .baseRefName, .headRefOid] | @tsv') ||
+    gt_die "could not check whether $base is the branch of a merged pull request"
+  [[ -n "$merged" ]] || return 0
+  gt_find_current_repo_fetch_remote ||
+    gt_die "could not resolve one exact fetch remote for the base repository"
+  gt_find_remote_ref_exact_url "$GT_REPO_FETCH_REMOTE_URL" "refs/heads/$base" ||
+    status=$?
+  case "$status" in
+    0) ;;
+    1) return 0 ;; # Deleted meanwhile: GitHub moves the pull request.
+    *) gt_die "could not read $base on GitHub" ;;
+  esac
+  while IFS=$'\t' read -r parent parent_base oid; do
+    [[ "$oid" == "$GT_REMOTE_REF_OID" ]] || continue
+    received=$(gt_gh_pr list --state merged --base "$base" --limit 1 \
+      --json number --jq '.[].number') ||
+      gt_die "could not check whether pull requests were merged into $base before"
+    [[ -z "$received" ]] || return 0
+    gt_die "PR #$number targets $base, the branch of PR #$parent, which already merged into $parent_base. To land it in $parent_base, first run: gh pr edit $number --base $parent_base -R $GT_CURRENT_REPO_IDENTITY. To land it in $base anyway, use git pr-land"
+  done <<<"$merged"
+}
+
+# Put the child of a parent that just landed on the stack's root base. GitHub
+# does the same when it deletes the parent's branch ("Automatically delete head
+# branches"), a moment after the merge, so the child may have moved already or
+# may move at any time. Moving it here, before the restack, leaves nothing for
+# GitHub to change during it. It also means that a run that stops later never
+# leaves the child on the landed parent's branch, where landing it would not
+# reach the root base.
+# GIT_TOOLS_TEST_PR_MOVE_PAUSE (test-only) sets the seconds between reads.
+_move_pause=2
+if [[ "${GIT_TOOLS_TEST_PR_MOVE_PAUSE:-}" =~ ^[0-9]+$ ]]; then
+  _move_pause=$GIT_TOOLS_TEST_PR_MOVE_PAUSE
+fi
+_move_child_to_root_base() {
+  local index="$1" base="$2" number="${_numbers[$1]}" url="${_head_urls[$1]}"
+  local discovered moved view tries=4
+
+  discovered=$(_stack_topology "$index" "${_expected_bases[$index]}") ||
+    gt_die "could not validate expected topology for PR #$number"
+  moved=$(_stack_topology "$index" "$base") ||
+    gt_die "could not validate expected topology for PR #$number"
+  view=$(gt_pr_view_tsv "$url") ||
+    gt_die "could not revalidate PR #$number topology"
+  if gt_pr_record_matches_topology "$view" "$discovered"; then
+    gt_say "moving PR #$number to $base"
+    # The record decides: the edit can also fail because GitHub was faster or
+    # is about to do it, and the first read after an edit can be out of date.
+    gt_gh_pr edit "$number" --base "$base" || true
+    while :; do
+      view=$(gt_pr_view_tsv "$url") ||
+        gt_die "could not read PR #$number after moving it to $base"
+      ! gt_pr_record_matches_topology "$view" "$moved" || break
+      tries=$((tries - 1))
+      if ((tries == 0)); then
+        gt_say "next: gh pr edit $number --base $base -R $GT_CURRENT_REPO_IDENTITY"
+        gt_die "PR #$number was not moved from ${_expected_bases[$index]} to $base; its parent has landed, so move it before landing it"
+      fi
+      sleep "$_move_pause"
+    done
+  elif ! gt_pr_record_matches_topology "$view" "$moved"; then
+    gt_die "PR #$number topology changed since stack discovery"
+  fi
+  _expected_bases[index]=$base
+}
+
 _refresh_restacked_topology() {
   local index="$1" base="$2" local_oid view live_oid expected
 
@@ -393,6 +477,8 @@ for _i in "${!_numbers[@]}"; do
   fi
 done
 
+_refuse_merged_root_base "${_bases[0]}"
+
 if [[ "$_dry_run" != 1 ]]; then
   _preflight_stack_topology
 fi
@@ -421,15 +507,31 @@ for _i in "${!_numbers[@]}"; do
   fi
   _land_args+=(--expect-topology "$_expected_topology")
 
-  _run_tool "${_land_args[@]}"
+  _land_status=0
+  _run_tool "${_land_args[@]}" || _land_status=$?
+  if ((_land_status != 0)); then
+    # The merge can stand although `git pr-land` failed (its base sync, say).
+    # Leave the child where a second run lands it on the root base.
+    if [[ "$_dry_run" == 0 ]] && ((_next_index < ${#_numbers[@]})) &&
+      _view=$(gt_pr_view_tsv "${_head_urls[$_i]}") &&
+      IFS=$'\t' read -r _ _state _ _ _ _ _base _ <<<"$_view" &&
+      [[ "$_state" == MERGED && "$_base" == "$_land_base" ]]; then
+      _move_child_to_root_base "$_next_index" "$_land_base"
+    fi
+    exit "$_land_status"
+  fi
 
   if ((_next_index < ${#_numbers[@]})); then
     _child="${_numbers[$_next_index]}"
     _child_url="${_head_urls[$_next_index]}"
+    if [[ "$_dry_run" == 0 ]]; then
+      _move_child_to_root_base "$_next_index" "$_land_base"
+    fi
     _child_topology=$(_stack_topology "$_next_index" \
       "${_expected_bases[$_next_index]}") ||
       gt_die "could not validate expected topology for PR #$_child"
-    _require_stack_topology "$_next_index" "$_child_topology"
+    [[ "$_dry_run" == 0 ]] ||
+      _require_stack_topology "$_next_index" "$_child_topology"
     # The just-landed parent's head is the child's old base. Pass it as the fork
     # point so the parent's commits drop out of the child instead of being
     # re-applied onto the root base (which conflicts after a squash merge).

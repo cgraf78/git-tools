@@ -386,6 +386,11 @@ conflict again. It does not when it leaves out the conflicting commits, such as
 those of a parent that has landed; then the command refuses as well, unless the
 parent resolved the conflict in the same way. Git before 2.38 cannot tell these
 apart; there the command only prints a note.
+
+Git's rebase overwrites an ignored file, such as a local `.env`, where a commit
+on its way tracks that path, and deletes it where a later commit stops tracking
+it. The command refuses when the branch, the new base, or a commit in between
+has the path of an untracked or ignored file, and names the file.
 The checked-out PR branch, `HEAD`, worktree cleanliness, and expected OID are
 revalidated after checkout and immediately before rebase and push. The push
 source is the captured immutable OID, so checkout hooks or concurrent local ref

@@ -790,12 +790,14 @@ gt_worktree_is_sparse() {
 # the untracked-file listing runs in the target worktree. A lookup failure
 # predicts success, leaving any refusal to Git, except in a sparse checkout:
 # there Git overwrites instead of refusing, so nothing would catch a miss and
-# a failure predicts a block.
+# a failure predicts a block. GT_CHECKOUT_BLOCKED_BY names one file in the way, as
+# Git prints it from the top of the worktree, or is empty.
 gt_checkout_would_succeed() {
   local path="$1" from="$2" to="$3" top meta added parent blocker listed i
   local status=""
   local -a wt_git=(git) candidates=()
 
+  GT_CHECKOUT_BLOCKED_BY=""
   [[ -z "$path" ]] || wt_git=(gt_git_without_local_env -C "$path")
   top=$("${wt_git[@]}" rev-parse --show-toplevel 2>/dev/null) ||
     {
@@ -857,7 +859,11 @@ gt_checkout_would_succeed() {
         _gt_checkout_lookup_failed "$path"
         return
       }
-    [[ -z "$listed" ]] || return 1
+    [[ -z "$listed" ]] || {
+      # shellcheck disable=SC2034 # consumed by the commands
+      GT_CHECKOUT_BLOCKED_BY=${listed%%$'\n'*}
+      return 1
+    }
   done
   return 0
 }

@@ -44,6 +44,10 @@ landed; then the command refuses as well, unless the parent resolved the
 conflict in the same way.
 Git before 2.38 cannot tell these apart; there the command only prints a note.
 .PP
+It also refuses when the branch, the new base, or a commit in between has the
+path of an untracked or ignored file, such as a local .env, because the rebase
+would overwrite or delete that file.
+.PP
 After checkout and immediately before rebase and push, the command requires
 HEAD, the fully qualified local head ref, worktree cleanliness, and the expected
 OID to agree. The force-push source is the captured immutable OID, so checkout

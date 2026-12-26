@@ -23,6 +23,8 @@ _root=$(cd -P -- "$(dirname -- "$_script_path")/.." && pwd)
 . "$_root/lib/git-tools-pr.sh"
 # shellcheck disable=SC1091
 . "$_root/lib/git-tools-base.sh"
+# shellcheck disable=SC1091
+. "$_root/lib/git-tools-cleanup.sh"
 # Loaded now, not on demand by gt_pr_checks_status during the readiness wait,
 # so a branch switch by a landing or restack cannot mix library versions.
 # shellcheck disable=SC1091
@@ -148,6 +150,10 @@ _preflight_stack_topology() {
         gt_die "stack branch ${_heads[$index]} is checked out or reserved in another worktree: $head_worktree"
       fi
       _refuse_edited_child_merge "$index"
+      # The same goes for a child that tracks the path of an ignored file here.
+      ! git cat-file -e "${_original_head_oids[$index]}^{commit}" 2>/dev/null ||
+        gt_checkout_would_succeed "" HEAD "${_original_head_oids[$index]}" ||
+        gt_die "restacking PR #${_numbers[$index]} would overwrite an untracked or ignored file: ${GT_CHECKOUT_BLOCKED_BY:-(unknown)}; nothing was landed. Move it away, then run this again"
     fi
   done
 }

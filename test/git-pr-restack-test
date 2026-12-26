@@ -862,6 +862,149 @@ result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" _pr_restack "$merge_re
 _assert_eq "still restacks a child that only merged its base" "0 child squashed other" \
   "$merge_rc $(git -C "$merge_remote" show child:child.txt) $(git -C "$merge_remote" show child:parent.txt) $(git -C "$merge_remote" show child:other.txt)"
 
+# Git overwrites an ignored file (a local .env) wherever a rebase passes a commit
+# that tracks its path, and deletes it when a later commit stops tracking it.
+# $1 says who tracks .env: `branch`, `base` (the new base starts to), `untracked`
+# (it was tracked, and the branch stops that), `between` (only within the
+# branch), or `current` (as `untracked`, but the branch is up to date).
+_track_env() {
+  printf 'tracked\n' >"$env_repo/.env"
+  git -C "$env_repo" add -f .env
+  git -C "$env_repo" commit -qm "track .env"
+}
+_untrack_env() {
+  git -C "$env_repo" rm -q --cached .env
+  rm -f "$env_repo/.env"
+  git -C "$env_repo" commit -qm "stop tracking .env"
+}
+_init_env_repo() {
+  env_repo=$(_tmpdir)
+  env_remote=$(_tmpdir)
+  git init --bare --initial-branch=main "$env_remote" >/dev/null
+  git init -q --initial-branch=main "$env_repo"
+  git -C "$env_repo" config user.email "test@test.com"
+  git -C "$env_repo" config user.name "Test"
+  git -C "$env_repo" config core.hooksPath /dev/null
+  git -C "$env_repo" config "url.$env_remote.insteadOf" \
+    https://github.test/example/repo.git
+  git -C "$env_repo" remote add origin https://github.test/example/repo.git
+  _commit_file "$env_repo" .gitignore .env "ignore .env"
+  case "$1" in untracked | current) _track_env ;; esac
+  git -C "$env_repo" switch --quiet -c child
+  case "$1" in
+    branch) _track_env ;;
+    untracked | current) _untrack_env ;;
+    between)
+      _track_env
+      _untrack_env
+      ;;
+  esac
+  _commit_file "$env_repo" child.txt child child
+  git -C "$env_repo" switch --quiet main
+  [[ "$1" != base ]] || _track_env
+  [[ "$1" == current ]] || _commit_file "$env_repo" other.txt other "main moves"
+  git -C "$env_repo" push --quiet -u origin main child
+  # Without .env in the way of the switch that the user would do.
+  git -C "$env_repo" switch --quiet --detach child
+  [[ "$1" != branch ]] || git -C "$env_repo" switch --quiet --detach main
+  env_start=$(git -C "$env_repo" rev-parse HEAD)
+}
+for env_case in branch base untracked between; do
+  _init_env_repo "$env_case"
+  printf 'my own\n' >"$env_repo/.env"
+  env_before=$(git -C "$env_remote" rev-parse child)
+  env_rc=0
+  result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" \
+    _pr_restack "$env_repo" 2 --base main 2>&1) || env_rc=$?
+  _assert_eq "an ignored file survives a restack ($env_case)" "1 my own" \
+    "$env_rc $(cat "$env_repo/.env" 2>/dev/null)"
+  _assert_contains "a restack names the ignored file in the way ($env_case)" \
+    "would overwrite an untracked or ignored file: .env; nothing was changed" "$result"
+  _assert_eq "a restack with a file in the way changes nothing ($env_case)" \
+    "$env_start $env_before" \
+    "$(git -C "$env_repo" rev-parse HEAD) $(git -C "$env_remote" rev-parse child)"
+  # The same restack works once the file is out of the way.
+  rm -f "$env_repo/.env"
+  env_rc=0
+  result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" \
+    _pr_restack "$env_repo" 2 --base main 2>&1) || env_rc=$?
+  _assert_eq "a restack without a file in the way works ($env_case)" "0 other" \
+    "$env_rc $(git -C "$env_remote" show child:other.txt 2>/dev/null)"
+done
+# The same where the path is harder to see. `relative`: settings that change what
+# `git log` prints, from a subdirectory. `folder`: the ignored file has the name of
+# a folder of the branch. `merged`: the commits came in with a merge of the new
+# base, and an old base is given, so the rebase replays them.
+for env_case in relative folder merged; do
+  env_args=(--base main)
+  env_file=.env
+  env_dir=""
+  case "$env_case" in
+    relative)
+      _init_env_repo between
+      git -C "$env_repo" config diff.relative true
+      env_dir=/sub
+      mkdir "$env_repo$env_dir"
+      ;;
+    folder)
+      _init_env_repo none
+      env_file=cache
+      git -C "$env_repo" switch --quiet child
+      mkdir "$env_repo/cache"
+      _commit_file "$env_repo" cache/x.txt x "add a folder"
+      git -C "$env_repo" rm -qr cache
+      git -C "$env_repo" commit -qm "remove the folder"
+      printf 'cache\n' >>"$env_repo/.git/info/exclude"
+      ;;
+    merged)
+      _init_env_repo none
+      git -C "$env_repo" push --quiet origin main~1:refs/heads/parent
+      git -C "$env_repo" switch --quiet main
+      _track_env
+      _untrack_env
+      git -C "$env_repo" switch --quiet child
+      git -C "$env_repo" merge --quiet --no-edit main >/dev/null 2>&1
+      git -C "$env_repo" switch --quiet main
+      _commit_file "$env_repo" last.txt last "main moves again"
+      git -C "$env_repo" switch --quiet child
+      env_args+=(--fork parent)
+      ;;
+  esac
+  git -C "$env_repo" push --quiet origin main child
+  printf 'my own\n' >"$env_repo/$env_file"
+  env_rc=0
+  result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" \
+    _pr_restack "$env_repo$env_dir" 2 "${env_args[@]}" 2>&1) || env_rc=$?
+  _assert_eq "an ignored file survives a restack ($env_case)" "1 my own" \
+    "$env_rc $(cat "$env_repo/$env_file" 2>/dev/null)"
+  _assert_contains "a restack names the ignored file in the way ($env_case)" \
+    "would overwrite an untracked or ignored file: $env_file; nothing was changed" "$result"
+done
+
+# A dry run fetches nothing. What it cannot look up is no file in the way, also
+# in a sparse checkout, where the same doubt otherwise counts as one.
+_init_env_repo none
+git -C "$env_repo" sparse-checkout set sub >/dev/null 2>&1
+env_other=$(_tmpdir)/other
+git clone -q "$env_remote" "$env_other"
+git -C "$env_other" config user.email "test@test.com"
+git -C "$env_other" config user.name "Test"
+git -C "$env_other" config core.hooksPath /dev/null
+_commit_file "$env_other" newer.txt newer "somebody moves main"
+git -C "$env_other" push --quiet origin main
+env_rc=0
+result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" \
+  _pr_restack "$env_repo" 2 --base main --dry-run 2>&1) || env_rc=$?
+_assert_eq "a dry run in a sparse checkout does not guess" 0 "$env_rc"
+
+_init_env_repo current
+printf 'my own\n' >"$env_repo/.env"
+env_rc=0
+result=$(GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" \
+  _pr_restack "$env_repo" 2 --base main 2>&1) || env_rc=$?
+_assert_eq "an ignored file does not stop the restack of an up-to-date branch" \
+  "0 my own" "$env_rc $(cat "$env_repo/.env" 2>/dev/null)"
+
 repo_same_name_fork=$(_tmpdir)
 remote_same_name_base=$(_tmpdir)
 remote_same_name_head=$(_tmpdir)

@@ -23,6 +23,8 @@ _root=$(cd -P -- "$(dirname -- "$_script_path")/.." && pwd)
 . "$_root/lib/git-tools-pr.sh"
 # shellcheck disable=SC1091
 . "$_root/lib/git-tools-base.sh"
+# shellcheck disable=SC1091
+. "$_root/lib/git-tools-cleanup.sh"
 
 _usage() {
   cat <<'EOF'
@@ -173,11 +175,11 @@ _checkout_head() {
   local oid="$2"
 
   if _local_branch_exists "$branch"; then
-    _run git switch --quiet "$branch"
+    _run git switch --quiet --no-overwrite-ignore "$branch"
     return 0
   fi
 
-  _run git switch --quiet -c "$branch" "$oid"
+  _run git switch --quiet --no-overwrite-ignore -c "$branch" "$oid"
 }
 
 # Resolve a base-repository branch to an immutable commit. Branch names never
@@ -255,17 +257,10 @@ _require_expected_topology() {
 }
 
 # The rebase drops merge commits, so refuse when one holds edits of its own. What
-# the new base or the fork point already contains is not replayed. A dry run
-# fetches nothing; without the commits it cannot tell and leaves it to the real
-# run.
+# the new base or the fork point already contains is not replayed.
 _refuse_edited_merge() {
-  local oid status=0
+  local status=0
 
-  if [[ "$_dry_run" == 1 ]]; then
-    for oid in "$_head_oid" "$_onto_oid" ${_fork_oid:+"$_fork_oid"}; do
-      git cat-file -e "$oid^{commit}" 2>/dev/null || return 0
-    done
-  fi
   gt_find_edited_merge "$_head_oid" "$_onto_oid" ${_fork_oid:+"$_fork_oid"} ||
     status=$?
   case "$status" in
@@ -273,6 +268,68 @@ _refuse_edited_merge() {
     1) ;;
     *) gt_die "could not check the merge commits of PR #$_number for edits of their own" ;;
   esac
+}
+
+# A dry run fetches nothing. Without the commits it cannot tell what the rebase
+# would do, and leaves the refusals to the real run.
+_commits_missing() {
+  local oid
+
+  [[ "$_dry_run" == 1 ]] || return 1
+  for oid in "$_head_oid" "$_onto_oid" ${_fork_oid:+"$_fork_oid"}; do
+    git cat-file -e "$oid^{commit}" 2>/dev/null || return 0
+  done
+  return 1
+}
+
+_die_file_in_the_way() {
+  gt_die "restacking PR #$_number would overwrite an untracked or ignored file: ${GT_CHECKOUT_BLOCKED_BY:-(unknown)}; nothing was changed. Move it away, then run this again"
+}
+
+# A rebase overwrites an ignored file (a local .env) wherever a commit it checks
+# out on the way tracks that path, and has no option against it. It even deletes
+# the file when a later commit stops tracking the path. Refuse when the branch,
+# the new base, or a commit in between has an untracked or ignored file's path.
+_refuse_overwrites() {
+  local head_oid top added parent listed merges i
+  local -a candidates=()
+
+  head_oid=$(git rev-parse --verify -q "HEAD^{commit}") || head_oid=""
+  gt_checkout_would_succeed "" "$head_oid" "$_head_oid" || _die_file_in_the_way
+
+  # A branch that is up to date stays as it is.
+  if [[ -z "$_fork_oid" || "$_fork_oid" == "$_onto_oid" ]] &&
+    git merge-base --is-ancestor "$_onto_oid" "$_head_oid" 2>/dev/null; then
+    merges=$(git rev-list --merges --max-count=1 "$_head_oid" "^$_onto_oid") ||
+      gt_die "could not inspect the commits of PR #$_number"
+    [[ -n "$merges" ]] || return 0
+  fi
+
+  gt_checkout_would_succeed "" "$_head_oid" "$_onto_oid" || _die_file_in_the_way
+  top=$(git rev-parse --show-toplevel) || gt_die "could not resolve the worktree"
+  # With an old base, everything after it is replayed, also commits that came in
+  # with a merge of the new base. Plumbing, because `git log` heeds settings that
+  # change the paths or add text to them.
+  while IFS= read -r -d '' added; do
+    # A file that has the name of a folder on the way is in the way as well.
+    parent=$added
+    while [[ "$parent" == */* ]]; do
+      parent=${parent%/*}
+      [[ ! -f "$top/$parent" && ! -L "$top/$parent" ]] || added=$parent
+    done
+    [[ ! -e "$top/$added" && ! -L "$top/$added" ]] ||
+      candidates+=(":(top,literal)$added")
+  done < <(git rev-list --no-merges "$_head_oid" "^${_fork_oid:-$_onto_oid}" 2>/dev/null |
+    git diff-tree --stdin --root -r -z --no-commit-id --name-only --no-renames \
+      --diff-filter=A 2>/dev/null)
+  for ((i = 0; i < ${#candidates[@]}; i += 500)); do
+    listed=$(git ls-files -o --full-name -- "${candidates[@]:i:500}") ||
+      gt_die "could not look for untracked files in the way of PR #$_number"
+    [[ -z "$listed" ]] || {
+      GT_CHECKOUT_BLOCKED_BY=${listed%%$'\n'*}
+      _die_file_in_the_way
+    }
+  done
 }
 
 gt_require_repo
@@ -376,7 +433,10 @@ if [[ -n "$_fork" ]]; then
     *) _fork_display="$_base_remote/$_fork" ;;
   esac
 fi
-_refuse_edited_merge
+if ! _commits_missing; then
+  _refuse_edited_merge
+  _refuse_overwrites
+fi
 _checkout_head "$_head" "$_head_oid"
 if [[ "$_dry_run" != 1 ]]; then
   _require_local_head_state "$_head_oid" checkout

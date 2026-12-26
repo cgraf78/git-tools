@@ -439,6 +439,22 @@ _assert_contains "does not report patch-equivalent byte-distinct content as merg
 _assert_eq "byte-distinct branch object is preserved" "$whitespace_oid" \
   "$(git -C "$whitespace_repo" rev-parse refs/heads/whitespace-distinct)"
 
+# A branch that cannot be compared with the default branch is an error, never a
+# branch without commits of its own, which would read as merged.
+uncounted_bin=$(_tmpdir)
+cat >"$uncounted_bin/git" <<'EOF'
+#!/usr/bin/env bash
+[[ "${1:-}" != rev-list ]] || exit 128
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$uncounted_bin/git"
+uncounted_rc=0
+uncounted_output=$(cd "$whitespace_repo" && PATH="$uncounted_bin:$unauth:$PATH" \
+  "$ROOT/bin/git-branch-audit" --base main --porcelain 2>&1) || uncounted_rc=$?
+_assert_eq "a failed branch comparison fails the audit" 1 "$uncounted_rc"
+_assert_not_contains "a failed branch comparison never reports the branch as merged" \
+  $'branch\twhitespace-distinct\ttrue\t' "$uncounted_output"
+
 # Never act on a valid-looking prefix from a failed inventory producer.
 partial_repo=$(_tmpdir)
 _git_init "$partial_repo"

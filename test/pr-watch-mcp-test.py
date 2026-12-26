@@ -223,6 +223,25 @@ class WatchTransportTest(unittest.TestCase):
         self.client.send("ping", 4)
         self.assertEqual(self.client.read()["id"], 4)
 
+    def test_killed_watcher_is_not_a_success(self) -> None:
+        """Exit code 0 means landable, and a killed watcher judged nothing."""
+        self.call(1, 11)
+        # The group, because `python3` can be a launcher that keeps the
+        # interpreter as a child.
+        os.killpg(os.getpgid(self.pid(11)), signal.SIGKILL)
+        data = self.client.read()["result"]["structuredContent"]
+        self.assertEqual(data["exit_code"], 128 + signal.SIGKILL)
+
+    def test_malformed_line_keeps_the_connection_and_its_watches(self) -> None:
+        self.call(1, 11)
+        pid = self.pid(11)
+        self.client.process.stdin.write(b"{broken\n")
+        self.client.process.stdin.flush()
+        self.assertIn("error", self.client.read())
+        self.client.send("ping", 2)
+        self.assertEqual(self.client.read()["id"], 2)
+        self.assertTrue(process_is_live(pid), "the running watch ended")
+
     def test_disconnect_reaps_child(self) -> None:
         self.call(1, 11)
         pid = self.pid(11)

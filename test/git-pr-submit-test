@@ -140,6 +140,9 @@ if [[ "$1 $2" == "repo view" ]]; then
 fi
 
 if [[ "$1" == api ]]; then
+  # The last query before refs move: another agent commits on main meanwhile.
+  [[ "${GH_COMMIT_ON_MAIN:-0}" == 0 ]] ||
+    "$real" commit --quiet --allow-empty -m "another agent's work"
   printf '%s\t%s\n' "${GH_AUTO_MERGE_ALLOWED:-true}" \
     "${GH_REPO_VISIBILITY:-public}"
   exit 0
@@ -708,6 +711,24 @@ _assert_eq "repository movement leaves main at the fetched base" \
   "$repo_race_base" "$(git -C "$repo_race_repo" rev-parse refs/heads/main)"
 _assert_eq "repository movement leaves the generated branch checked out" \
   "$repo_race_branch" "$(git -C "$repo_race_repo" branch --show-current)"
+
+# Moving main back to the fetched base must not drop a commit that landed on it
+# after the submitted head was read: no other branch holds that commit.
+main_race_repo=$(_tmpdir)/main-race-repo
+main_race_log=$(_tmpdir)/main-race-gh.log
+export GH_LOG="$main_race_log"
+_clone_main_repo "$remote" "$main_race_repo"
+printf 'main race\n' >"$main_race_repo/main-race.txt"
+git -C "$main_race_repo" add main-race.txt
+git -C "$main_race_repo" commit -m "Exercise main race" >/dev/null
+status=0
+result=$(cd "$main_race_repo" && GH_COMMIT_ON_MAIN=1 PATH="$bin_dir:$PATH" \
+  "$ROOT/bin/git-pr-submit" 2>&1) || status=$?
+_assert_eq "main movement before its reset is nonzero" "1" "$status"
+_assert_contains "main movement before its reset is reported" \
+  "local main could not be restored" "$result"
+_assert_eq "a commit made on main during the submission stays on main" \
+  "another agent's work" "$(git -C "$main_race_repo" log -1 --format=%s main)"
 
 # A successful `git switch main` is not sufficient proof that the checkout is
 # on the fetched base OID. Detect a hook or concurrent process moving the ref

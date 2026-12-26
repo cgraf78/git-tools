@@ -311,6 +311,12 @@ if [[ "$1 $2" == "pr view" ]]; then
         printf '4\tOPEN\tfalse\tCLEAN\tfeature\t%s\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/4\tFeature PR\n' "$GH_PR_HEAD_OID"
       fi
       ;;
+    # Retargeted from the moment the file GH_RETARGETED exists.
+    retargeted-before-merge)
+      base=main
+      [[ ! -e "${GH_RETARGETED:?}" ]] || base=release
+      printf '4\tOPEN\tfalse\tCLEAN\tfeature\t%s\t%s\texample/repo\tfalse\thttps://github.test/example/repo/pull/4\tFeature PR\n' "$GH_PR_HEAD_OID" "$base"
+      ;;
     retargeted-after-merge)
       if [[ -f "$state_file" ]]; then
         printf '4\tMERGED\tfalse\tUNKNOWN\tfeature\t%s\trelease\texample/repo\tfalse\thttps://github.test/example/repo/pull/4\tFeature PR\n' "$GH_PR_HEAD_OID"

@@ -187,6 +187,33 @@ _assert_contains "an unlistable process view keeps the worktree" \
 _assert_eq "an unlistable process view keeps the branch" "$(printf 'busy\nmain')" \
   "$(_branches "$in_use_repo")"
 
+# When Git cannot answer what a worktree holds, the worktree stays: a failed
+# lookup must not read as "nothing to lose". This git fails, printing nothing,
+# when its arguments contain GIT_FAILED_LOOKUP.
+failed_lookup_bin=$(_tmpdir)
+cat >"$failed_lookup_bin/git" <<'EOF'
+#!/usr/bin/env bash
+[[ " $* " != *" $GIT_FAILED_LOOKUP "* ]] || exit 128
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$failed_lookup_bin/git"
+_cleanup_with_failed_lookup() {
+  (cd "$1" && PATH="$failed_lookup_bin:$PATH" GIT_FAILED_LOOKUP="$2" \
+    "$ROOT/bin/git-cleanup-repo" --base main --all --remove-worktrees 2>&1)
+}
+
+# Work committed on a detached HEAD and left behind: only this worktree's HEAD
+# reflog holds it.
+git -C "$in_use_dir" switch --quiet --detach
+_commit_file "$in_use_dir" detached.txt detached "detached work"
+git -C "$in_use_dir" switch --quiet busy
+result=$(_cleanup_with_failed_lookup "$in_use_repo" \
+  "rev-list --stdin --not --branches --tags --remotes")
+_assert_contains "a failed search for unreachable commits is reported" \
+  "could not inspect the worktree's HEAD reflog and own refs: $in_use_dir" "$result"
+_assert_contains "a commit only the HEAD reflog holds survives a failed search for it" \
+  "detached work" "$(git -C "$in_use_dir" log -g --format=%s HEAD 2>&1)"
+
 # Expected-old-OID deletion must preserve a branch that advances after
 # classification but before the ref transaction.
 ref_race_repo=$(_clone_remote)
@@ -378,6 +405,12 @@ _assert_eq "ignored content preserves worktree" present \
   "$(if [[ -e "$ignored_worktree_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
 _assert_contains "a hidden-content keep under --all says the branch is not proven merged" \
   "(untracked or ignored notes.local); it is not proven merged" "$ignored_worktree_output"
+result=$(_cleanup_with_failed_lookup "$ignored_worktree_repo" \
+  "status --porcelain=v1 -z --ignored=matching")
+_assert_contains "a failed status is reported" \
+  "could not inspect worktree status: $ignored_worktree_dir" "$result"
+_assert_eq "an ignored file survives a failed status" "private local data" \
+  "$(cat "$ignored_worktree_dir/notes.local" 2>&1)"
 
 # The hidden-content keep names what is in the way, says when the branch is
 # merged anyway, and points at the setting that marks generated entries
@@ -966,6 +999,11 @@ for hidden_mode in skip-worktree assume-unchanged; do
   _assert_eq "$hidden_mode preserves worktree" present \
     "$(if [[ -e "$hidden_worktree_dir" ]]; then printf 'present'; else printf 'missing'; fi)"
 done
+result=$(_cleanup_with_failed_lookup "$hidden_worktree_repo" "ls-files -v")
+_assert_contains "a failed index flag listing is reported" \
+  "could not inspect worktree status: $hidden_worktree_dir" "$result"
+_assert_eq "an edit that status hides survives a failed index flag listing" \
+  "hidden local edit" "$(cat "$hidden_worktree_dir/hidden.txt" 2>&1)"
 
 corrupt_worktree_repo=$(_clone_remote)
 git -C "$corrupt_worktree_repo" switch --quiet -c corrupt-work

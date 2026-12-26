@@ -110,6 +110,10 @@ if [[ "$1 $2" == "pr checks" ]]; then
       printf 'build\tpass\tSUCCESS\tci\thttps://example/check/build\n'
       printf 'lint\tfail\tFAILURE\tci\thttps://example/check/lint\n'
       ;;
+    cancel)
+      printf 'build\tpass\tSUCCESS\tci\thttps://example/check/build\n'
+      printf 'lint\tcancel\tCANCELLED\tci\thttps://example/check/lint\n'
+      ;;
     none)
       printf "no checks reported on the 'feature/a' branch\n"
       exit 1
@@ -160,6 +164,9 @@ result=$(GH_CHECK_CASE=fail PATH="$bin_dir:$PATH" git -C "$repo" pr-checks 12 2>
 status=$?
 _assert_status "failing checks exit one" 1 "$status"
 _assert_contains "summarizes failing checks" "checks: fail (1 pass, 1 fail)" "$result"
+
+GH_CHECK_CASE=cancel PATH="$bin_dir:$PATH" git -C "$repo" pr-checks 12 >/dev/null 2>&1
+_assert_status "a cancelled check exits one like a failing one" 1 "$?"
 
 result=$(GH_CHECK_CASE=none PATH="$bin_dir:$PATH" git -C "$repo" pr-checks 12 --porcelain 2>&1)
 status=$?

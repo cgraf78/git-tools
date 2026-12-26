@@ -344,6 +344,28 @@ result=$(git -C "$orphan_head_repo" cleanup-repo --porcelain \
   --retire-worktree "$orphan_head_dir" 2>&1)
 _assert_contains "an unreferenced detached HEAD keeps its worktree" \
   $'keep-worktree\t'"$orphan_head_dir"$'\tunreachable-head\t'"$orphan_head_oid" "$result"
+# Nor is one whose owner commits there after its old HEAD was proven merged:
+# this git makes that commit as the last check before the removal starts.
+raced_head_dir="$(_tmpdir)/detached"
+git -C "$orphan_head_repo" worktree add --quiet --detach "$raced_head_dir" main
+raced_head_bin=$(_tmpdir)
+cat >"$raced_head_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *" ls-files -v "* ]]; then
+  printf 'late\n' >"$GIT_RACED_HEAD_DIR/late.txt"
+  "$GIT_TOOLS_TEST_REAL_GIT" -C "$GIT_RACED_HEAD_DIR" add late.txt
+  "$GIT_TOOLS_TEST_REAL_GIT" -C "$GIT_RACED_HEAD_DIR" commit --quiet -m "late work"
+fi
+exec "$GIT_TOOLS_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$raced_head_bin/git"
+result=$(cd "$orphan_head_repo" && PATH="$raced_head_bin:$PATH" \
+  GIT_RACED_HEAD_DIR="$raced_head_dir" \
+  "$ROOT/bin/git-cleanup-repo" --porcelain --worktree "$raced_head_dir" 2>&1)
+_assert_contains "a detached HEAD that moved during cleanup keeps its worktree" \
+  $'keep-worktree\t'"$raced_head_dir"$'\tbranch-changed\t' "$result"
+_assert_eq "a commit made in a detached worktree during cleanup survives" "late work" \
+  "$(git -C "$raced_head_dir" log -1 --format=%s 2>&1)"
 
 # Every selected worktree gets exactly one outcome record, whichever pass
 # decides it, in a dry run too.

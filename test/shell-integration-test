@@ -230,6 +230,11 @@ git -C "$repo" commit -q -m "add stash fixture"
 printf 'stash restored\n' >"$repo/stash.txt"
 git -C "$repo" stash push -q -m "shell integration stash"
 GIT_TOOLS_TEST_FZF_MATCH="shell integration stash"
+printf 'n\n' | (cd "$repo" && git_tools_fzf_stash >/dev/null 2>&1)
+assert_contains "stash picker keeps a declined stash" \
+  "shell integration stash" "$(git -C "$repo" stash list)"
+assert_eq "stash picker leaves the files alone when declined" \
+  "stash base" "$(cat "$repo/stash.txt")"
 printf 'y\n' | (cd "$repo" && git_tools_fzf_stash >/dev/null)
 assert_eq "stash picker pops the confirmed selection" \
   "" "$(git -C "$repo" stash list)"
@@ -265,6 +270,15 @@ assert_contains "worktree picker enters the selected worktree" \
   "cwd=$worktree_root/topic" "$list_output"
 assert_contains "worktree picker uses the consumer compact hook" \
   "--consumer-pick" "$(cat "$fzf_args")"
+
+printf 'unsaved\n' >"$worktree_root/topic/unsaved.txt"
+unsaved_rc=0
+(cd "$repo" && git_tools_worktree_remove topic >/dev/null 2>&1) || unsaved_rc=$?
+assert_eq "worktree removal fails when files would be lost" yes \
+  "$([[ "$unsaved_rc" == 0 ]] || printf yes)"
+assert_eq "worktree removal keeps a worktree with an untracked file" \
+  "unsaved" "$(cat "$worktree_root/topic/unsaved.txt" 2>&1)"
+rm -f "$worktree_root/topic/unsaved.txt"
 
 remove_output=$(cd "$repo" && git_tools_worktree_remove topic)
 assert_contains "worktree removal reports the removed path" \

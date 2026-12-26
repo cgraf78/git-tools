@@ -105,6 +105,25 @@ _run_tool() {
   "$@"
 }
 
+# `git pr-restack` refuses a child whose merge commit holds edits of its own.
+# Find it before the first landing where the commits are here already, so that
+# the stack does not stop halfway. Anything uncertain is left to that command.
+_refuse_edited_child_merge() {
+  local index="$1" oid status=0
+  local -a kept=()
+
+  while IFS= read -r oid; do
+    [[ -z "$oid" ]] || kept+=("$oid")
+  done < <(git for-each-ref --format='%(objectname)' \
+    "refs/heads/${_bases[0]}" "refs/remotes/*/${_bases[0]}" 2>/dev/null)
+  # Only merges made on the child itself: the root base known here may be old, and
+  # then a merge that came in with a newer one would look like the child's.
+  gt_find_edited_merge --first-parent "${_original_head_oids[$index]}" \
+    "${_original_head_oids[$index - 1]}" ${kept[@]+"${kept[@]}"} || status=$?
+  [[ "$status" != 0 ]] ||
+    gt_die "PR #${_numbers[$index]} contains merge commit $GT_EDITED_MERGE_OID with edits of its own, which its restack would drop; nothing was landed. See them with: git show --remerge-diff $GT_EDITED_MERGE_OID. Rebase ${_heads[$index]} yourself and make those edits again"
+}
+
 _preflight_stack_topology() {
   local current current_ref head_worktree index operation
 
@@ -128,6 +147,7 @@ _preflight_stack_topology() {
         "$current_ref" != "refs/heads/${_heads[$index]}" ]]; then
         gt_die "stack branch ${_heads[$index]} is checked out or reserved in another worktree: $head_worktree"
       fi
+      _refuse_edited_child_merge "$index"
     fi
   done
 }

@@ -104,6 +104,40 @@ _validate_base() {
   fi
 }
 
+# The rebase drops merge commits, so refuse when one holds edits of its own.
+_refuse_edited_merge() {
+  local base="$1" newest advice keeps subjects status=0
+  local older_fixup=$'\n(fixup|squash|amend)!'
+
+  # With these settings the rebase keeps merges as they are, unless it changes a
+  # commit before them. git absorb changes none, but an older fixup would.
+  keeps=$(git config --type=bool --get rebase.rebaseMerges 2>/dev/null) ||
+    keeps=$(git config --get rebase.rebaseMerges 2>/dev/null) || keeps=""
+  case "$keeps" in
+    true | no-rebase-cousins)
+      subjects=$(git log --no-show-signature --format=%s "$base..HEAD") ||
+        _die "could not read the commits since $base"
+      [[ $'\n'"$subjects" =~ $older_fixup ]] || return 0
+      ;;
+  esac
+
+  gt_find_edited_merge HEAD "$base" || status=$?
+  case "$status" in
+    0) ;;
+    1) return 0 ;;
+    *) _die "could not check the merge commits since $base for edits of their own" ;;
+  esac
+  # Only behind the newest merge are there no merged commits left to copy.
+  newest=$(git rev-list --first-parent --merges --max-count=1 HEAD "^$base") ||
+    _die "could not find the newest merge commit since $base"
+  if [[ "$newest" == "$(git rev-parse HEAD)" ]]; then
+    advice="There is no commit after the newest merge to absorb into, so make a new commit of the staged changes"
+  else
+    advice="To keep them, run: git absorb-and-rebase --base $newest"
+  fi
+  _die "merge commit $GT_EDITED_MERGE_OID holds edits of its own, which the rebase would drop; nothing was changed. See them with: git show --remerge-diff $GT_EDITED_MERGE_OID. $advice (git absorb fixes no commit before a merge)"
+}
+
 _parse_args() {
   _explicit_base=""
 
@@ -141,6 +175,7 @@ _ensure_ready
 
 _base=$(_derive_base)
 _validate_base "$_base"
+_refuse_edited_merge "$_base"
 
 printf 'git absorb-and-rebase: base %s\n' "$_base" >&2
 

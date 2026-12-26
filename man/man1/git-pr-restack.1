@@ -35,6 +35,15 @@ Stack orchestration additionally binds the discovered pull request number, head,
 head OID, base, head repository, cross-repository state, and canonical URL at
 each rebase, push, and base-edit boundary.
 .PP
+A rebase leaves merge commits out. The command refuses, before it changes
+anything, when a merge commit of the pull request holds edits of its own. Plain
+merges of the base are rebased as usual, and so are merges that only resolve
+conflicts, because the rebase stops at the same conflict again. It does not when
+it leaves out the conflicting commits, such as those of a parent that has
+landed; then the command refuses as well, unless the parent resolved the
+conflict in the same way.
+Git before 2.38 cannot tell these apart; there the command only prints a note.
+.PP
 After checkout and immediately before rebase and push, the command requires
 HEAD, the fully qualified local head ref, worktree cleanliness, and the expected
 OID to agree. The force-push source is the captured immutable OID, so checkout

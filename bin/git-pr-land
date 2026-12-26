@@ -668,18 +668,18 @@ if [[ "$_dry_run" != 1 ]]; then
     gt_die "merge command succeeded but PR #$_number state could not be verified"
   }
   IFS=$'\t' read -r _ _after_state _ <<<"$_after_view"
-  if [[ "$_after_state" == "MERGED" ]]; then
-    _publish_merged
-  fi
-  if [[ -n "$_expected_topology" ]] &&
-    ! gt_pr_record_matches_topology "$_after_view" "$_expected_topology"; then
-    gt_die "PR #$_number merged; cleanup incomplete: topology changed after merge"
-  fi
+  # First of all, because a changed topology may be the reason: a push just
+  # before the merge moves the head, and GitHub then refuses the pinned merge.
   if [[ "$_after_state" != "MERGED" ]]; then
     if ((_merge_status != 0)); then
       gt_die "merge command failed for PR #$_number (state: $_after_state)"
     fi
     gt_die "PR #$_number is not merged after merge command (state: $_after_state); local cleanup skipped"
+  fi
+  _publish_merged
+  if [[ -n "$_expected_topology" ]] &&
+    ! gt_pr_record_matches_topology "$_after_view" "$_expected_topology"; then
+    gt_die "PR #$_number merged; cleanup incomplete: topology changed after merge"
   fi
   if ((_merge_status != 0)); then
     gt_say "PR #$_number is merged despite merge command exit $_merge_status"

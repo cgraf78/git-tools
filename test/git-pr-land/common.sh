@@ -274,6 +274,14 @@ if [[ "$1 $2" == "pr view" ]]; then
         printf '4\tOPEN\tfalse\tCLEAN\tfeature\t%s\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/4\tFeature PR\n' "$GH_PR_HEAD_OID"
       fi
       ;;
+    head-moved-before-merge)
+      # Someone pushed after the last read, so GitHub refused the pinned merge.
+      if [[ -f "$state_file" ]]; then
+        printf '4\tOPEN\tfalse\tCLEAN\tfeature\t%s\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/4\tFeature PR\n' 2222222222222222222222222222222222222222
+      else
+        printf '4\tOPEN\tfalse\tCLEAN\tfeature\t%s\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/4\tFeature PR\n' "$GH_PR_HEAD_OID"
+      fi
+      ;;
     queued)
       printf '4\tOPEN\tfalse\tCLEAN\tfeature\t%s\tmain\texample/repo\tfalse\thttps://github.test/example/repo/pull/4\tFeature PR\n' "$GH_PR_HEAD_OID"
       ;;
@@ -456,7 +464,7 @@ if [[ "$1 $2" == "pr merge" ]]; then
   fi
   printf '%s\n' "$*" >>"$log"
   case "${GH_PR_CASE:-ready}" in
-    merged-after-error)
+    merged-after-error | head-moved-before-merge)
       : >"$state_file"
       exit 1
       ;;

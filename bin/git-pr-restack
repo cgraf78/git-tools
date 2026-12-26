@@ -256,6 +256,29 @@ _require_expected_topology() {
     gt_die "PR #$_number topology changed since stack discovery"
 }
 
+# GitHub can take some seconds to show a push or an edit. Read the pull request
+# until it is as in record $2, for as long as it still is as in record $1. Fail
+# with message $3 when it stays so, and at once when it is anything else.
+# GIT_TOOLS_TEST_PR_VIEW_PAUSE (test-only) sets the seconds between reads.
+_view_pause=2
+if [[ "${GIT_TOOLS_TEST_PR_VIEW_PAUSE:-}" =~ ^[0-9]+$ ]]; then
+  _view_pause=$GIT_TOOLS_TEST_PR_VIEW_PAUSE
+fi
+_await_topology() {
+  local before="$1" after="$2" failure="$3" view tries=15
+
+  while :; do
+    view=$(gt_pr_view_tsv "$_url") ||
+      gt_die "could not read PR #$_number after changing it on GitHub"
+    ! gt_pr_record_matches_topology "$view" "$after" || return 0
+    tries=$((tries - 1))
+    if ((tries == 0)) || ! gt_pr_record_matches_topology "$view" "$before"; then
+      gt_die "PR #$_number $failure"
+    fi
+    sleep "$_view_pause"
+  done
+}
+
 # The rebase drops merge commits, so refuse when one holds edits of its own. What
 # the new base or the fork point already contains is not replayed.
 _refuse_edited_merge() {
@@ -480,25 +503,18 @@ if [[ "$_push" == 1 ]]; then
     _post_push_topology=$(gt_pr_topology_tsv "$_number" "$_head" \
       "$_new_head_oid" "$_current_base" "$_head_repo" "$_cross_repo" \
       "$_url") || gt_die "could not construct post-push topology for PR #$_number"
-    _post_push_view=$(gt_pr_view_tsv "$_url") ||
-      gt_die "could not verify PR #$_number after push"
-    gt_pr_record_matches_topology "$_post_push_view" "$_post_push_topology" ||
-      gt_die "PR #$_number head OID did not update after push"
+    _await_topology "$_expected_topology" "$_post_push_topology" \
+      "head OID did not update after push"
   fi
   if [[ -n "$_base_override" && "$_base_override" != "$_current_base" ]]; then
     gt_say "updating PR #$_number base to $_base_override"
     _run gt_gh_pr edit "$_number" --base "$_base_override"
     if [[ "$_dry_run" != 1 ]]; then
-      _after_view=$(gt_pr_view_tsv "$_url") ||
-        gt_die "could not verify PR #$_number after base update"
       _after_topology=$(gt_pr_topology_tsv "$_number" "$_head" "$_new_head_oid" \
         "$_base_override" "$_head_repo" "$_cross_repo" "$_url") ||
         gt_die "could not construct expected topology for PR #$_number"
-      gt_pr_record_matches_topology "$_after_view" "$_after_topology" ||
-        gt_die "PR #$_number topology changed after base update"
-      IFS=$'\t' read -r _ _ _ _ _ _ _after_base _ <<<"$_after_view"
-      [[ "$_after_base" == "$_base_override" ]] ||
-        gt_die "PR #$_number base was not updated to $_base_override"
+      _await_topology "$_post_push_topology" "$_after_topology" \
+        "topology changed after base update, or its base was not updated to $_base_override"
     fi
   fi
 else

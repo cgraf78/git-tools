@@ -66,6 +66,8 @@ _commit_file() {
   git -C "$repo" commit -m "$message" >/dev/null
 }
 
+# No pauses between the reads that wait for GitHub.
+export GIT_TOOLS_TEST_PR_VIEW_PAUSE=0
 _pr_restack() {
   local repo="$1"
   shift
@@ -152,6 +154,16 @@ _head_oid() {
   oid=$(git ls-remote --refs "$remote" refs/heads/child 2>/dev/null |
     awk 'NR == 1 { print $1 }')
   [[ -n "$oid" ]] || oid=$(git rev-parse refs/heads/child)
+  # The first reads after a push still show the head from before it.
+  if [[ -n "${GH_STALE_HEAD_READS:-}" ]]; then
+    [[ -f "$log.head" ]] || printf '%s\n' "$oid" >"$log.head"
+    if [[ "$oid" != "$(cat "$log.head")" ]]; then
+      printf 'read\n' >>"$log.reads"
+      if (($(wc -l <"$log.reads") <= GH_STALE_HEAD_READS)); then
+        oid=$(cat "$log.head")
+      fi
+    fi
+  fi
   printf '%s\n' "$oid"
 }
 
@@ -182,7 +194,10 @@ if [[ "$1 $2" == "pr view" ]]; then
   case "${GH_PR_CASE:-open}" in
     open)
       base=parent
-      [[ ! -f "$edit_state" ]] || base=main
+      if [[ -f "$edit_state" ]]; then
+        printf 'read\n' >>"$edit_state"
+        (($(wc -l <"$edit_state") <= ${GH_STALE_BASE_READS:-0})) || base=main
+      fi
       printf '2\tOPEN\tfalse\tCLEAN\tchild\t%s\t%s\texample/repo\tfalse\thttps://github.test/example/repo/pull/2\tChild PR\n' "$head_oid" "$base"
       ;;
     draft)
@@ -310,6 +325,20 @@ if [[ -d "$repo_moved/.git/worktrees/before" ]]; then
 else
   _fail "restack keeps a moved worktree's registration"
 fi
+
+# GitHub needs a moment to show a push, and then an edit.
+repo_slow=$(_tmpdir)
+remote_slow=$(_tmpdir)
+log_slow=$(_tmpdir)/gh.log
+_init_stack_repo "$repo_slow" "$remote_slow"
+_commit_file "$repo_slow" post-parent.txt advanced "advance main"
+git -C "$repo_slow" push --quiet origin main
+slow_rc=0
+result=$(GH_STALE_HEAD_READS=3 GH_STALE_BASE_READS=3 GH_LOG="$log_slow" \
+  PATH="$bin_dir:$PATH" _pr_restack "$repo_slow" 2 --base main 2>&1) || slow_rc=$?
+_assert_eq "restack waits until GitHub shows the push and the new base" \
+  "0 pr edit 2 --base main --repo github.test/example/repo" \
+  "$slow_rc $(cat "$log_slow")"
 
 repo_stale_pr_oid=$(_tmpdir)
 remote_stale_pr_oid=$(_tmpdir)

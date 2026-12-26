@@ -268,7 +268,8 @@ _await_topology() {
   local before="$1" after="$2" failure="$3" view tries=15
 
   while :; do
-    view=$(gt_pr_view_tsv "$_url") || gt_die "could not verify PR #$_number: $failure"
+    view=$(gt_pr_view_tsv "$_url") ||
+      gt_die "could not read PR #$_number after changing it on GitHub"
     ! gt_pr_record_matches_topology "$view" "$after" || return 0
     tries=$((tries - 1))
     if ((tries == 0)) || ! gt_pr_record_matches_topology "$view" "$before"; then

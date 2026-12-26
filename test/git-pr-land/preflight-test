@@ -503,6 +503,31 @@ else
   _pass "remote lookup failure: does not merge"
 fi
 
+# Somebody retargets the pull request during that same lookup, the last step
+# before the merge: merging now would put the work on a branch nobody checked.
+retarget_bin=$(_tmpdir)
+retarget_marker=$(_tmpdir)/retargeted
+cat >"$retarget_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"refs/heads/feature"* &&
+  ("${1:-}" == ls-remote || "${5:-}" == ls-remote) ]]; then
+  : >"$GH_RETARGETED"
+fi
+exec "$GIT_TEST_PROXY" "$@"
+EOF
+chmod +x "$retarget_bin/git"
+retarget_rc=0
+retarget_output=$(cd "$repo_remote_lookup_failure" &&
+  GH_LOG="$log_remote_lookup_failure" GH_PR_CASE=retargeted-before-merge \
+    GH_RETARGETED="$retarget_marker" GIT_TEST_PROXY="$bin_dir/git" \
+    PATH="$retarget_bin:$bin_dir:$ROOT/bin:$GT_TEST_SYSTEM_PATH" \
+    "$ROOT/bin/git-pr-land" 4 2>&1) || retarget_rc=$?
+_assert_eq "retargeted before the merge: refuses" 1 "$retarget_rc"
+_assert_contains "retargeted before the merge: reports the change" \
+  "PR #4 topology changed" "$retarget_output"
+_assert_eq "retargeted before the merge: does not merge" "" \
+  "$(cat "$log_remote_lookup_failure" 2>/dev/null)"
+
 repo_status_failure=$(_tmpdir)
 remote_status_failure=$(_tmpdir)
 log_status_failure=$(_tmpdir)/gh.log

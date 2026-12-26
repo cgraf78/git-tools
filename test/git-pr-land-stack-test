@@ -431,6 +431,10 @@ if [[ "$1 $2" == "pr checks" ]]; then
     fail)
       printf 'fail\n'
       ;;
+    pending)
+      printf 'pending\n'
+      exit 8
+      ;;
     none)
       printf 'none\n'
       ;;
@@ -1358,6 +1362,15 @@ _assert_contains "a no-CI stack lands" \
 
 result=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" GH_MERGE_CASE=dirty STACK_LOG="$log" _pr_land_stack "$repo" 1 --check-timeout 1 --check-interval 1 2>&1 || true)
 _assert_contains "times out persistent dirty merge state" "timed out waiting for PR #2 after restack: merge DIRTY, checks pass" "$result"
+
+# GitHub calls a pull request CLEAN while checks it does not require still run.
+log_pending=$(_tmpdir)/stack.log
+result=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" GH_CHECK_CASE=pending \
+  STACK_LOG="$log_pending" _pr_land_stack "$repo" 1 --check-timeout 1 --check-interval 1 2>&1 || true)
+_assert_contains "a CLEAN child waits for its running checks" \
+  "timed out waiting for PR #2 after restack: merge CLEAN, checks pending" "$result"
+_assert_not_contains "a child with running checks is not landed" \
+  "land https://github.test/example/repo/pull/2" "$(cat "$log_pending")"
 
 log_keep=$(_tmpdir)/stack.log
 PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" STACK_LOG="$log_keep" \

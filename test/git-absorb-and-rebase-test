@@ -322,6 +322,34 @@ else
     "$merge_rc $(git -C "$merge_repo" show HEAD:later.txt) $(git -C "$merge_repo" show HEAD:app.txt) $(git -C "$merge_repo" show HEAD:other.txt)"
 fi
 
+# A base the branch was not cut from would move the branch onto other work. The
+# refusal comes before git-absorb runs, so a stand-in that makes one fixup
+# commit lets this case run where git-absorb is not installed.
+absorb_bin=$(_tmpdir)
+cat >"$absorb_bin/git-absorb" <<'EOF'
+#!/bin/sh
+[ "$1" = --version ] || exec git commit --quiet --fixup=HEAD
+EOF
+chmod +x "$absorb_bin/git-absorb"
+unrelated_repo=$(_tmpdir)
+_git_init "$unrelated_repo"
+_commit_file "$unrelated_repo" README.md base base
+git -C "$unrelated_repo" switch --quiet -c elsewhere
+_commit_file "$unrelated_repo" other.txt other "other branch's work"
+git -C "$unrelated_repo" switch --quiet -c feature main
+_commit_file "$unrelated_repo" app.txt alpha "add app"
+printf 'alpha fixed\n' >"$unrelated_repo/app.txt"
+git -C "$unrelated_repo" add app.txt
+unrelated_head=$(git -C "$unrelated_repo" rev-parse HEAD)
+result=$(PATH="$absorb_bin:$PATH" git -C "$unrelated_repo" \
+  absorb-and-rebase --base elsewhere 2>&1 || true)
+_assert_contains "refuses a base that is not an ancestor" \
+  "base is not an ancestor of HEAD" "$result"
+_assert_eq "a refused base leaves the branch where it was" "$unrelated_head" \
+  "$(git -C "$unrelated_repo" rev-parse feature)"
+_assert_eq "a refused base leaves the fix staged" "app.txt" \
+  "$(git -C "$unrelated_repo" diff --cached --name-only)"
+
 if ((_failures > 0)); then
   printf '%s failure(s)\n' "$_failures" >&2
   exit 1

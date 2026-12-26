@@ -184,6 +184,15 @@ _wait_watch 12
 _assert_eq "a rate limit is waited out" 0 "$status"
 _assert_eq "the wait matched the reset" 1120 "$(cat "$_clock")"
 
+# One that outlasts the deadline ends the wait there. The green answer to a
+# third check, which must never be asked for, ends a watcher that waits on.
+_scenario
+_serve 1 '{"message":"API rate limit exceeded"}' 403 "X-Ratelimit-Remaining: 0" "X-Ratelimit-Reset: 1792077250"
+_serve 3 "$(_response "$(_green_pr 12)")"
+_wait_watch --timeout 100 12
+_assert_eq "a rate limit past the deadline exits 3" 3 "$status"
+_assert_eq "a rate limit past the deadline ends the wait at the deadline" 1100 "$(cat "$_clock")"
+
 _scenario
 touch "$FAKE_GH_DIR/call-1.hang" "$FAKE_GH_DIR/call-1.ignore-term"
 printf '200\n' >"$FAKE_GH_DIR/call-1.status"

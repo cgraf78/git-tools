@@ -202,7 +202,9 @@ _assert_contains "keeps a branch whose tree never appeared on the base" \
 
 # A matching mainline snapshot proves nothing unless the branch changed
 # something and the match came after the branch point. Each of these branches
-# equals some mainline snapshot but landed nothing, so each is kept.
+# equals some mainline snapshot but landed nothing, so each is kept. Main ends
+# with a change and its revert, so wip-empty and netzero, which changed nothing
+# in the end, equal a snapshot after their branch point too.
 tree_fp_repo=$(_clone_remote)
 _commit_file "$tree_fp_repo" c.txt c "add c"
 git -C "$tree_fp_repo" push --quiet origin main
@@ -220,6 +222,9 @@ git -C "$tree_fp_repo" switch --quiet main
 git -C "$tree_fp_repo" switch --quiet --orphan empty-orphan
 git -C "$tree_fp_repo" commit --quiet --allow-empty -m "orphan start"
 git -C "$tree_fp_repo" switch --quiet main
+_commit_file "$tree_fp_repo" d.txt d "add d"
+git -C "$tree_fp_repo" revert --no-edit HEAD >/dev/null
+git -C "$tree_fp_repo" push --quiet origin main
 result=$(git -C "$tree_fp_repo" cleanup-repo 2>&1)
 for tree_fp_branch in wip-empty revert-c netzero empty-orphan; do
   _assert_contains "keeps $tree_fp_branch, which matches a snapshot but landed nothing" \

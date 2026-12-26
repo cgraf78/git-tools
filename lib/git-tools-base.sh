@@ -481,7 +481,13 @@ _gt_squash_patch_merged() (
     "$_gt_squash_path_file" \
     "$_gt_squash_branch_delta_file" \
     "$_gt_squash_candidate_delta_file" \
-    "$_gt_squash_comparison_error_file"' HUP INT TERM
+    "$_gt_squash_comparison_error_file"' HUP TERM
+  trap '_gt_squash_patch_cleanup 130 "$_gt_squash_branch_file" \
+    "$_gt_squash_base_file" "$_gt_squash_tmpdir" \
+    "$_gt_squash_path_file" \
+    "$_gt_squash_branch_delta_file" \
+    "$_gt_squash_candidate_delta_file" \
+    "$_gt_squash_comparison_error_file"' INT
   _gt_squash_tmpdir=$(mktemp -d \
     "$_gt_squash_tmp_root/git-tools-patch.XXXXXX") || exit 2
   _gt_squash_branch_file="$_gt_squash_tmpdir/branch.patch-ids"
@@ -502,7 +508,8 @@ _gt_squash_patch_merged() (
   # Expanding now is the Bash 3.2 compatibility fix.
   # shellcheck disable=SC2064
   trap "$_gt_squash_exit_trap" EXIT
-  trap 'exit 2' HUP INT TERM
+  trap 'exit 2' HUP TERM
+  trap 'exit 130' INT
   : >"$_gt_squash_comparison_error_file" || exit 2
 
   git diff --no-ext-diff --no-textconv --binary --full-index \
@@ -628,6 +635,13 @@ _gt_branch_content_merged_oids() {
   case "$squash_status" in
     0) return 0 ;;
     1) ;;
+    130)
+      # Ctrl-C. Bash takes it for handled when the child it waited for exits, so
+      # end this shell with a child that dies of the signal as well. Otherwise
+      # the command goes on, and calls the interrupted branch unmerged.
+      sh -c 'kill -INT "$PPID"; kill -INT "$$"'
+      return 1
+      ;;
     *) return 1 ;;
   esac
 

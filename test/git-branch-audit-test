@@ -5,6 +5,10 @@
 set -uo pipefail
 
 ROOT=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# The Ctrl-C case below needs INT deliverable; see default-signals.sh.
+# shellcheck source=test/lib/default-signals.sh
+. "$ROOT/test/lib/default-signals.sh" || exit 1
+gt_test_default_signals "${BASH_SOURCE[0]}" "$@"
 PATH="$ROOT/bin:$PATH"
 export NO_COLOR=1
 
@@ -512,6 +516,58 @@ _assert_not_contains "SHA-1-width proof is rejected in SHA-256 repository" \
   $'\tcontent-merged\t'"$sha256_squashed_oid" "$cross_format_output"
 _assert_eq "cross-format proof fails before cherry fallback" "" \
   "$(if [[ -e "$cross_format_log" ]]; then printf invoked; fi)"
+
+# Ctrl-C reaches every process of the command. During a merge proof, also while it
+# sets up, it must end the command: going on would call the interrupted branch
+# unmerged. A stand-in for a program of the proof interrupts its own process
+# group, which job control gives to the command alone.
+if gt_test_signal_ignored INT; then
+  _pass "Ctrl-C during a merge proof (skipped: ignored at start)"
+else
+  interrupt_bin=$(_tmpdir)
+  cat >"$interrupt_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$GIT_TEST_INTERRUPT_AT" == "${1:-}" ]]; then
+  : >"${GIT_TEST_INTERRUPTED:?}"
+  kill -INT 0
+fi
+exec "${GIT_TOOLS_TEST_REAL_GIT:-/usr/bin/git}" "$@"
+EOF
+  cat >"$interrupt_bin/mktemp" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$GIT_TEST_INTERRUPT_AT" == mktemp && "$*" == *git-tools-patch.* ]]; then
+  : >"${GIT_TEST_INTERRUPTED:?}"
+  kill -INT 0
+fi
+exec "${GIT_TEST_MKTEMP:?}" "$@"
+EOF
+  chmod +x "$interrupt_bin/git" "$interrupt_bin/mktemp"
+  for interrupt_at in mktemp patch-id; do
+    interrupt_tmp=$(_tmpdir)
+    interrupt_out=$(_tmpdir)/out
+    set -m
+    (
+      cd "$squash_repo" || exit 1
+      exec env PATH="$interrupt_bin:$PATH" TMPDIR="$interrupt_tmp" \
+        GIT_TEST_INTERRUPT_AT="$interrupt_at" \
+        GIT_TEST_INTERRUPTED="$interrupt_out.reached" \
+        GIT_TEST_MKTEMP="$(command -v mktemp)" \
+        "$ROOT/bin/git-branch-audit" --base main --porcelain
+    ) >"$interrupt_out" 2>/dev/null &
+    interrupt_pid=$!
+    set +m
+    interrupt_rc=0
+    wait "$interrupt_pid" 2>/dev/null || interrupt_rc=$?
+    _assert_eq "Ctrl-C during a merge proof ends the command ($interrupt_at)" \
+      "130 reached" \
+      "$interrupt_rc $([[ ! -e "$interrupt_out.reached" ]] || printf reached)"
+    _assert_not_contains \
+      "Ctrl-C during a merge proof reports no branch as unmerged ($interrupt_at)" \
+      $'\tfalse\t' "$(cat "$interrupt_out")"
+    _assert_eq "Ctrl-C during a merge proof leaves no temporary files ($interrupt_at)" \
+      "" "$(ls -A "$interrupt_tmp")"
+  done
+fi
 
 outside=$(_tmpdir)
 result=$(git -C "$outside" branch-audit 2>&1 || true)

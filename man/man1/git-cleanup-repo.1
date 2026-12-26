@@ -121,7 +121,14 @@ evidence a branch whose tip GitHub has never seen
 .RB ( unpublished )
 or whose lookup failed
 .RB ( pr\-unknown )
-is kept too. Without that evidence such a branch is still selected, and its
+is kept too. A github.com remote whose route cannot be proven (because of
+.BR core.sshCommand ,
+.BR ssh.variant ,
+a
+.B GIT_SSH*
+variable, or an
+.B insteadOf
+alias, say) counts as a failed lookup. Without that evidence such a branch is still selected, and its
 commits made after the remote branch went are lost.
 .TP
 .BR \-a ", " \-\-all

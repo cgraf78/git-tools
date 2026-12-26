@@ -209,6 +209,44 @@ _cleanup_github_identity() {
   printf '%s\n' "$identity"
 }
 
+# Succeed when a cleanup remote looks like github.com: by its host as
+# configured, after Git's own `insteadOf` rewriting, or after OpenSSH resolved a
+# Host alias (all local lookups). Where the transport really goes stays
+# unproven, so this never enables pull request evidence. It only tells a GitHub
+# remote whose route a setting hides from a server without pull requests.
+# ssh.github.com is GitHub's SSH service on port 443.
+_looks_like_github() {
+  local url host resolved
+
+  for url in "$1" "$(git ls-remote --get-url "$1" 2>/dev/null)"; do
+    resolved=""
+    case "$url" in
+      *://*)
+        host=${url#*://}
+        host=${host%%/*}
+        ;;
+      *:*) host=${url%%:*} ;;
+      *) continue ;;
+    esac
+    host=${host##*@}
+    host=${host%%:*}
+    [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+    case "$url" in
+      http://* | https://*) ;;
+      *)
+        resolved=$(ssh -G -- "$host" 2>/dev/null </dev/null |
+          sed -n 's/^hostname //p') || resolved=""
+        ;;
+    esac
+    for host in "$host" "$resolved"; do
+      case $(gt_lowercase "$host") in
+        github.com | ssh.github.com) return 0 ;;
+      esac
+    done
+  done
+  return 1
+}
+
 # Succeed when a branch's gone upstream is evidence that it landed: its own
 # remote branch is gone (gt_own_upstream_gone) and that remote branch was not
 # a default branch. A default branch is renamed, not deleted after landing
@@ -810,6 +848,12 @@ _delete_reason() {
   if [[ "$_gone" == 1 ]] &&
     _gone_upstream_is_evidence "$branch" "$upstream_track" "$remote_name" \
       "$remote_ref"; then
+    # Commits made after the remote branch went may exist only here, and
+    # GitHub, which could tell, cannot be asked safely.
+    if [[ "$_github_unproven" == 1 ]]; then
+      printf 'pr-unknown\t\n'
+      return 1
+    fi
     printf 'upstream-gone\t\n'
     return 0
   fi
@@ -1438,11 +1482,16 @@ _pr_unknown_branches=()
 _unpublished_branches=()
 _github_host=""
 _github_repo=""
+_github_unproven=0
 if [[ "$_fetch" == 1 ]] && command -v gh >/dev/null 2>&1 &&
-  command -v jq >/dev/null 2>&1 &&
-  _github_identity=$(_cleanup_github_identity "$_remote_url" 2>/dev/null); then
-  _github_host=${_github_identity%%/*}
-  _github_repo=${_github_identity#*/}
+  command -v jq >/dev/null 2>&1; then
+  if _github_identity=$(_cleanup_github_identity "$_remote_url" 2>/dev/null); then
+    _github_host=${_github_identity%%/*}
+    _github_repo=${_github_identity#*/}
+  elif [[ "$_gone" == 1 ]] && _looks_like_github "$_remote_url"; then
+    _github_unproven=1
+    _say "could not prove that $_remote reaches github.com (its URL is unusual, or core.sshCommand, ssh.variant, GIT_SSH*, or insteadOf hides the route), so its pull requests are not looked up; --gone keeps branches that are not proven merged"
+  fi
 fi
 
 # A non-writing hash probe detects the native SHA width without requiring the

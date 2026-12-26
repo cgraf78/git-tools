@@ -110,6 +110,72 @@ if command -v jq >/dev/null 2>&1; then
   _assert_contains "a failed lookup keeps a gone-upstream branch's selected worktree" \
     $'keep-worktree\t'"$pu_gone_wt"$'\tpr-unknown\tlookup-failed' "$result"
 
+  # The same when a setting hides where a github.com remote really goes: no
+  # lookup is made then, and --gone must not read that as "not on GitHub". The
+  # fake ssh serves a local repository. For `ssh -G` it repeats the host it was
+  # asked about, as OpenSSH does for a host without configuration, except for
+  # `work`, a Host alias for github.com.
+  hr_bin=$(_tmpdir)
+  cat >"$hr_bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == -G ]]; then
+  for host; do :; done
+  host=${host##*@}
+  [[ "$host" != work ]] || host=github.com
+  printf 'hostname %s\n' "$host"
+  exit 0
+fi
+exec git-upload-pack "${FAKE_SSH_REPO:?}"
+EOF
+  chmod +x "$hr_bin/ssh"
+  # $1 names the case, $2 is the remote URL, $3 a `git config` setting or "",
+  # and $4 the wanted record. Extra arguments are environment assignments.
+  _hidden_route_case() {
+    local name="$1" url="$2" setting="$3" wanted="$4" repo tip bare
+    shift 4
+
+    repo=$(_gone_followup_repo hidden-route followup) || return 1
+    tip=$(git -C "$repo" rev-parse refs/heads/hidden-route)
+    bare=$(git -C "$repo" ls-remote --get-url origin)
+    git -C "$repo" remote set-url origin "$url"
+    [[ -z "$setting" ]] ||
+      git -C "$repo" config "${setting%%=*}" "${setting#*=}"
+    result=$(cd "$repo" && env PATH="$hr_bin:$gh_bin:$PATH" \
+      FAKE_GH_DIR="$gh_dir" FAKE_SSH_REPO="$bare" "$@" \
+      git cleanup-repo --porcelain ${hr_gone:+"$hr_gone"} 2>&1)
+    _assert_contains "$name" "$wanted" "$result"
+    [[ "$wanted" == keep-branch* ]] || return 0
+    _assert_eq "$name: the unpushed commit survives" "$tip" \
+      "$(git -C "$repo" rev-parse -q --verify refs/heads/hidden-route)"
+  }
+  hr_gone=--gone
+  hr_keep=$'keep-branch\thidden-route\tpr-unknown\t'
+  _hidden_route_case "core.sshCommand on a github.com remote keeps a branch from --gone" \
+    git@github.com:acme/widgets.git "core.sshCommand=$hr_bin/ssh" "$hr_keep"
+  _hidden_route_case "GIT_SSH_COMMAND on a github.com remote keeps a branch from --gone" \
+    git@github.com:acme/widgets.git "" "$hr_keep" GIT_SSH_COMMAND="$hr_bin/ssh"
+  _hidden_route_case "an insteadOf alias for github.com keeps a branch from --gone" \
+    gh:acme/widgets.git "url.git@github.com:.insteadOf=gh:" "$hr_keep"
+  _hidden_route_case "an SSH alias for github.com with core.sshCommand keeps a branch from --gone" \
+    work:acme/widgets.git "core.sshCommand=$hr_bin/ssh" "$hr_keep"
+  _hidden_route_case "GitHub's SSH port 443 keeps a branch from --gone" \
+    ssh://git@ssh.github.com:443/acme/widgets.git "" "$hr_keep"
+  _assert_contains "a hidden route is explained" \
+    "could not prove that origin reaches github.com" "$result"
+  _hidden_route_case "the host's case does not matter to --gone" \
+    git@GitHub.com:acme/widgets.git "core.sshCommand=$hr_bin/ssh" "$hr_keep"
+  # Without --gone nothing is at stake, so nothing changes and nothing is said.
+  hr_gone="" _hidden_route_case "a hidden route without --gone leaves the decision as it was" \
+    git@github.com:acme/widgets.git "core.sshCommand=$hr_bin/ssh" \
+    $'keep-branch\thidden-route\tmerge-unproven\tupstream-gone'
+  _assert_not_contains "a hidden route without --gone is not mentioned" \
+    "could not prove" "$result"
+  # Another server has no pull requests to ask about, so --gone means what it
+  # says there.
+  _hidden_route_case "core.sshCommand on another host leaves --gone as it was" \
+    git@git.example.test:acme/widgets.git "core.sshCommand=$hr_bin/ssh" \
+    $'delete-branch\thidden-route\tupstream-gone\t'
+
   # GitHub not knowing a tip proves nothing about --gone for a branch whose
   # upstream is not gone: it stays an ordinary unproven branch.
   np_repo=$(_github_clone)

@@ -774,6 +774,27 @@ else
   _pass "a child with edits in a merge commit (skipped: Git before 2.38 cannot tell)"
 fi
 
+# The same for a child that tracks the path of an ignored file in the checkout.
+env_repo=$(_tmpdir)
+env_log=$(_tmpdir)/stack.log
+_git_init "$env_repo"
+printf '.env\n' >"$env_repo/.git/info/exclude"
+git -C "$env_repo" branch feature/a
+git -C "$env_repo" switch --quiet -c feature/b
+printf 'tracked\n' >"$env_repo/.env"
+git -C "$env_repo" add -f .env
+git -C "$env_repo" commit -qm "track .env"
+git -C "$env_repo" branch feature/c
+git -C "$env_repo" switch --quiet main
+printf 'my own\n' >"$env_repo/.env"
+env_rc=0
+env_output=$(PATH="$bin_dir:$PATH" GIT_TOOLS_TOOL_DIR="$bin_dir" \
+  STACK_LOG="$env_log" _pr_land_stack "$env_repo" 1 2>&1) || env_rc=$?
+_assert_eq "a child that tracks an ignored file's path: refuses, nothing lands" \
+  "1 my own " "$env_rc $(cat "$env_repo/.env") $(cat "$env_log" 2>/dev/null)"
+_assert_contains "a child that tracks an ignored file's path: names the file" \
+  "PR #2 would overwrite an untracked or ignored file: .env; nothing was landed" "$env_output"
+
 enumeration_repo=$(_tmpdir)
 enumeration_bin=$(_tmpdir)
 enumeration_log=$(_tmpdir)/stack.log

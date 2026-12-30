@@ -381,6 +381,104 @@ for cleanup_surface in help man bash zsh fish; do
     "$cleanup_options" "$("_cleanup_${cleanup_surface}_options")"
 done
 
+# A name that Bash completes must reach the command as it is, whatever characters
+# it has and whichever quote is open. Each place that takes a name must offer the
+# names that start with the typed word, all of them and no others, in a form that
+# the shell reads back unchanged.
+names_repo=$(_tmpdir)
+git init -q "$names_repo" || exit 1
+names_commit=$(git -C "$names_repo" -c user.name=t -c user.email=t@example.com \
+  commit-tree -m x "$(git -C "$names_repo" mktree </dev/null)") || exit 1
+# shellcheck disable=SC2016 # the characters themselves
+for name in heads/plain 'heads/a$HOME&b' 'heads/a,b@c=d%e+f' 'heads/it'\''s(1)' \
+  'heads/#12' 'heads/x{1,2}!' 'heads/q"`;<|>' heads/é remotes/origin/plain \
+  'remotes/origin/r$HOME'; do
+  git -C "$names_repo" update-ref "refs/$name" "$names_commit" || exit 1
+done
+git -C "$names_repo" config remote.origin.url /nowhere
+# shellcheck disable=SC2016
+git -C "$names_repo" config 'remote.a$HOME&.url' /nowhere
+
+# Prints what Bash $1 offers for command $2 after option $3 for the typed word $4,
+# one name a line: as the shell reads it back behind the quote $5, or with "raw"
+# as it is.
+_completed_names() {
+  # shellcheck disable=SC2016 # expanded by the child
+  (cd "$names_repo" && "$1" --norc -c '
+    . "$1" || exit
+    function=$(complete -p | sed -n "s/.*-F \([^ ]*\) .*/\1/p")
+    COMP_WORDS=(command ${2:+"$2"} "$3")
+    COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+    "$function" command "$3" "${2:-command}"
+    for word in ${COMPREPLY[@]+"${COMPREPLY[@]}"}; do
+      if [[ "$4" == raw ]]; then
+        printf "%s\n" "$word"
+      else
+        eval "printf \"%s\\n\" $4$word$4"
+      fi
+    done' _ "$ROOT/completions/$2.bash" "$3" "$4" "$5") | LC_ALL=C sort
+}
+_names_in() {
+  case "$1" in
+    remotes) git -C "$names_repo" remote ;;
+    heads) git -C "$names_repo" for-each-ref --format='%(refname:short)' refs/heads ;;
+    all) git -C "$names_repo" for-each-ref --format='%(refname:short)' refs/heads refs/remotes ;;
+  esac | LC_ALL=C sort
+}
+# Every place that takes a name: command, option before it, names it takes.
+names_places='git-absorb-and-rebase -b all
+git-absorb-and-rebase --base all
+git-cleanup-repo -b heads
+git-cleanup-repo --base heads
+git-cleanup-repo -r remotes
+git-cleanup-repo --remote remotes
+git-pr-checks . all
+git-pr-land . all
+git-pr-land-stack . all
+git-pr-open -B all
+git-pr-open --base all
+git-pr-open -H all
+git-pr-open --head all
+git-pr-ready . all
+git-pr-restack . all
+git-pr-restack -b all
+git-pr-restack --base all
+git-pr-restack --fork all
+git-pr-stack . all
+git-pr-sync-stack . all
+git-pr-watch . heads'
+_assert_eq "the places that complete names are all listed" \
+  "$(cd "$ROOT/completions" && grep -l for-each-ref -- *.bash | sed 's/\.bash$//' | LC_ALL=C sort)" \
+  "$(printf '%s\n' "$names_places" | sed 's/ .*//' | LC_ALL=C sort -u)"
+# The typed word, the quote it opens, and the start of a name that it means.
+# shellcheck disable=SC2016
+names_words=('' '' '' 'pl' '' pl '"' '"' '' "'" "'" '' '"a\$H' '"' 'a$H'
+  "'a\$H" "'" 'a$H' 'a\$H' '' 'a$H')
+# macOS has Bash 3.2 as /bin/bash.
+for names_bash in bash /bin/bash; do
+  [[ -x $(type -P "$names_bash") ]] || continue
+  # An old Bash compares the typed word with its quotes, so it finds nothing then.
+  names_count=${#names_words[@]}
+  [[ -n $("$names_bash" --norc -c "compgen -W ab -- '\"a'") ]] || names_count=6
+  while read -r command option names; do
+    [[ "$option" != . ]] || option=''
+    names=$(_names_in "$names")
+    for ((i = 0; i < names_count; i += 3)); do
+      _assert_eq "$names_bash completes names unchanged: $command $option ${names_words[i]}" \
+        "$(while IFS= read -r name; do
+          [[ "$name" != "${names_words[i + 2]}"* ]] || printf '%s\n' "$name"
+        done <<<"$names")" \
+        "$(_completed_names "$names_bash" "$command" "$option" "${names_words[i]}" "${names_words[i + 1]}")"
+    done
+    # The history is only read at a prompt, where an open `!` would name an entry.
+    case "$names" in *'!'*)
+      _assert_eq "$names_bash completes a name with an exclamation mark: $command $option" \
+        'x\{1,2\}\!' "$(_completed_names "$names_bash" "$command" "$option" x raw)"
+      ;;
+    esac
+  done <<<"$names_places"
+done
+
 prefix=$(_tmpdir)
 install_out=$(_tmpdir)/install.out
 PREFIX="$prefix" "$ROOT/install.sh" >"$install_out" 2>&1

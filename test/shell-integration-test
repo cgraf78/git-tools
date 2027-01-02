@@ -106,6 +106,7 @@ if [[ "$preview" == *'{}'* ]]; then
   preview="${preview%%\{\}*}$(quote "$selection")${preview#*\{\}}"
 fi
 "$SHELL" -c "$preview" >"$GIT_TOOLS_TEST_FZF_PREVIEW" 2>&1
+exit 0
 EOF
 
 cat >"$fixture_bin/editor" <<'EOF'
@@ -233,6 +234,56 @@ assert_contains "branch picker keeps its workflow prompt" \
   "--prompt=branch> " "$(cat "$fzf_args")"
 
 git -C "$repo" switch -q main
+
+# Whoever can push to a remote chooses its branch names. None of them may act as
+# an option, in the preview or when it is chosen.
+git -C "$repo" branch victim main
+git -C "$repo" commit --quiet --allow-empty -m "later work"
+for name in -f --output=tracked.txt -Cvictim -; do
+  git -C "$repo" update-ref "refs/remotes/origin/$name" "$base_oid"
+  printf 'unsaved\n' >"$repo/tracked.txt"
+  option_rc=0
+  option_output=$(cd "$repo" && SHELL="$BASH" GIT_TOOLS_TEST_FZF_MATCH="$name" \
+    GIT_TOOLS_TEST_FZF_PREVIEW="$preview_output" git_tools_fzf_branch 2>&1) ||
+    option_rc=$?
+  assert_eq "branch $name is refused" 1 "$option_rc"
+  assert_contains "branch $name is refused with a reason" \
+    "error: could not switch to $name; Git creates no local branch" "$option_output"
+  assert_eq "branch $name leaves unsaved changes alone" unsaved \
+    "$(cat "$repo/tracked.txt")"
+  assert_eq "branch $name leaves the checkout on its branch" main \
+    "$(git -C "$repo" branch --show-current)"
+  assert_eq "branch $name moves no other branch" "$base_oid" \
+    "$(git -C "$repo" rev-parse refs/heads/victim)"
+  git -C "$repo" update-ref -d "refs/remotes/origin/$name"
+done
+
+# A clone can hold such a branch. It can be chosen like any other.
+git -C "$repo" update-ref refs/heads/-Cvictim main
+(cd "$repo" && GIT_TOOLS_TEST_FZF_MATCH=-Cvictim \
+  git_tools_fzf_branch >/dev/null 2>&1)
+assert_eq "local branch that looks like an option is switched to" -Cvictim \
+  "$(git -C "$repo" branch --show-current)"
+git -C "$repo" switch -q main
+git -C "$repo" update-ref -d refs/heads/-Cvictim
+
+# `git switch` fails here, and `git checkout` must not take the name for a file.
+git -C "$repo" update-ref refs/remotes/origin/tracked.txt "$base_oid"
+git -C "$repo" config checkout.guess false
+(cd "$repo" && GIT_TOOLS_TEST_FZF_MATCH=tracked.txt \
+  git_tools_fzf_branch >/dev/null 2>&1)
+assert_eq "branch named like a file leaves the file alone" unsaved \
+  "$(cat "$repo/tracked.txt")"
+git -C "$repo" config --unset checkout.guess
+git -C "$repo" update-ref -d refs/remotes/origin/tracked.txt
+git -C "$repo" restore tracked.txt
+
+(cd "$repo" && SHELL="$BASH" GIT_TOOLS_TEST_FZF_MATCH=feature \
+  GIT_TOOLS_TEST_FZF_PREVIEW="$preview_output" git_tools_fzf_branch >/dev/null 2>&1)
+assert_contains "branch picker previews the commits of a branch" base \
+  "$(cat "$preview_output")"
+git -C "$repo" switch -q main
+
 printf 'latest\n' >"$repo/latest.txt"
 git -C "$repo" add latest.txt
 git -C "$repo" commit -q -m "latest subject"

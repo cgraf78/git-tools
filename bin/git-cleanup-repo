@@ -606,7 +606,8 @@ _switch_to_base() {
     case "$origin" in
       refs/heads/"$_base" | "") ;;
       refs/heads/*)
-        git switch --quiet --no-guess "${origin#refs/heads/}" ||
+        # A name may look like an option: `-Cother` resets `other`.
+        git switch --quiet --no-guess -- "${origin#refs/heads/}" ||
           back="; the checkout is still on $_base, since switching back to ${origin#refs/heads/} failed"
         ;;
       *)

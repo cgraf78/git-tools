@@ -347,10 +347,16 @@ _base_update_clear() {
 _switch_and_merge_base() {
   local remote="$1" base="$2" base_oid="$3" ref_status=0
 
+  # Also after `--`, `git switch` takes this name for the previous branch.
+  if [[ "$base" == - ]]; then
+    gt_say "not updating $base; Git cannot switch to a branch of this name"
+    return 1
+  fi
   _base_update_clear "" "$base" "$base_oid" || return 1
   _local_branch_exists "$base" || ref_status=$?
   if [[ "$ref_status" == 0 ]]; then
-    _run git switch --quiet --no-overwrite-ignore "$base" || return 1
+    # A name from a remote may look like an option: `-Cother` resets `other`.
+    _run git switch --quiet --no-overwrite-ignore -- "$base" || return 1
   elif [[ "$ref_status" != 1 ]]; then
     return 1
   else

@@ -175,7 +175,8 @@ _checkout_head() {
   local oid="$2"
 
   if _local_branch_exists "$branch"; then
-    _run git switch --quiet --no-overwrite-ignore "$branch"
+    # A name from a remote may look like an option: `-Cother` resets `other`.
+    _run git switch --quiet --no-overwrite-ignore -- "$branch"
     return 0
   fi
 

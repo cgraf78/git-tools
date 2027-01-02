@@ -72,19 +72,29 @@ _git_tools_main_worktree() {
 git_tools_fzf_branch() {
   _git_tools_require_repo || return
 
+  # A name from a remote may look like an option, such as `-f` or `--output=x`.
   local branch
   branch=$(
     git branch -a --sort=-committerdate --format='%(refname:short)' |
       sed 's|^origin/||' | awk '!seen[$0]++' |
       git_tools_fzf_preview \
         --prompt="branch> " \
-        --preview="git log --oneline --graph --color=always -20 {}"
+        --preview="git log --oneline --graph --color=always -20 --end-of-options {} --"
   ) || return
 
   [[ -n "$branch" ]] || return
+  if [[ "$branch" == -* ]]; then
+    # Only `switch` can take such a name, and only when the branch is local. It
+    # takes a single `-` for the previous branch.
+    [[ "$branch" != - ]] && git switch -- "$branch" && return
+    printf 'error: could not switch to %s; Git creates no local branch whose name starts with "-"\n' \
+      "$branch" >&2
+    return 1
+  fi
   # `checkout` retains compatibility with older Git versions that predate
   # `switch`; suppress only switch's expected unsupported/fallback diagnostic.
-  git switch "$branch" 2>/dev/null || git checkout "$branch"
+  # Without the `--`, it could restore a file of that name and lose its changes.
+  git switch -- "$branch" 2>/dev/null || git checkout "$branch" --
 }
 
 # Select one recent commit and render its full show output.

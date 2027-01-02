@@ -233,6 +233,29 @@ _assert_contains "main worktree deletes its former merged branch" \
 _assert_eq "main worktree cleanup keeps the linked worktree's branch" \
   "$(printf 'main\nside')" "$(_branches "$lw_primary_repo")"
 
+# Git refuses the fast-forward here, because of an ignored file, and the
+# checkout returns to its branch. `git switch -Cvictim` would instead reset the
+# branch `victim` and drop its unpushed commit.
+op_repo=$(_clone_remote)
+git -C "$op_repo" switch --quiet -c ahead
+_commit_file "$op_repo" blocked.txt remote "remote work"
+git -C "$op_repo" push --quiet origin ahead:main
+git -C "$op_repo" switch --quiet -c victim main
+_commit_file "$op_repo" victim.txt victim "unpushed work"
+op_victim=$(git -C "$op_repo" rev-parse victim)
+git -C "$op_repo" switch --quiet main
+git -C "$op_repo" update-ref refs/heads/-Cvictim main
+git -C "$op_repo" symbolic-ref HEAD refs/heads/-Cvictim
+printf 'blocked.txt\n' >>"$op_repo/.git/info/exclude"
+printf 'local\n' >"$op_repo/blocked.txt"
+result=$(git -C "$op_repo" cleanup-repo 2>&1) || :
+_assert_contains "a refused fast-forward is reported" \
+  "could not fast-forward main" "$result"
+_assert_eq "returning to a branch that looks like an option moves no other branch" \
+  "$op_victim" "$(git -C "$op_repo" rev-parse refs/heads/victim)"
+_assert_eq "the checkout returns to a branch that looks like an option" \
+  refs/heads/-Cvictim "$(_head_ref "$op_repo")"
+
 # A detached linked worktree updates the base elsewhere and stays detached.
 lw_detached_repo=$(_merged_feature_repo)
 lw_detached_remote=$(git -C "$lw_detached_repo" rev-parse refs/remotes/origin/main)

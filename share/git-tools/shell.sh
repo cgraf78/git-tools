@@ -93,13 +93,15 @@ git_tools_fzf_log() {
 
   # The first hexadecimal word is the commit: Git never shortens one below four
   # digits, and a color code has at most three in a row.
+  # `head -1` would end early, and with `pipefail` the stopped `grep` would fail
+  # the pick when the message holds another such word.
   local commit
   commit=$(
     git log --no-show-signature --oneline --graph --color=always --decorate -200 |
       git_tools_fzf_preview --ansi \
         --prompt="commit> " \
         --preview="echo {} | grep -oE '[0-9a-f]{4,}' | head -1 | xargs git show --color=always --stat -p" |
-      grep -oE '[0-9a-f]{4,}' | head -1
+      grep -oE '[0-9a-f]{4,}' | sed -n 1p
   ) || return
 
   [[ -n "$commit" ]] || return

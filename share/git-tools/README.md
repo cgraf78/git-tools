@@ -35,6 +35,12 @@ defaults:
 - `git_tools_fzf_pick ARGS...` invokes the compact path picker.
 - `git_tools_edit_file PATH` opens the selected changed file.
 
+The picker hooks must pass their arguments on to fzf and return the chosen line
+unchanged. The changed-file picker puts a field that fzf does not show in front
+of each line; a key binding of your own sees it in `{}`, while `{2..}` is the
+line on the screen. The edit hook gets `./-name` or `./+name` for a path that
+starts with `-` or `+`, so that no editor takes it for an option or a command.
+
 The provider defines a hook only when the consumer has not already done so.
 That condition is important for reloadable shell configurations: sourcing the
 provider again must not silently replace consumer policy.

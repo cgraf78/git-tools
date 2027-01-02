@@ -69,6 +69,41 @@ _assert_eq "linked landing records the ref update in the reflog" \
   "pr-land: fast-forward main to origin/main" \
   "$(git -C "$lr_repo" reflog -1 --format=%gs refs/heads/main)"
 
+# A remote names its branches. `git switch -Cvictim` would reset the branch
+# `victim` and drop its unpushed commit.
+op_repo=$(_tmpdir)
+op_remote=$(_tmpdir)
+_init_repo "$op_repo" "$op_remote"
+git -C "$op_repo" push --quiet origin main:refs/heads/-Cvictim
+git -C "$op_repo" update-ref refs/heads/-Cvictim main
+git -C "$op_repo" switch --quiet -c victim
+_commit_file "$op_repo" victim.txt victim "unpushed work"
+op_victim=$(git -C "$op_repo" rev-parse victim)
+git -C "$op_repo" switch --quiet feature
+result=$(GH_PR_CASE=option-base GH_PR_BASE=-Cvictim GH_LOG="$(_tmpdir)/gh.log" \
+  PATH="$bin_dir:$PATH" _pr_land "$op_repo" 4 2>&1) || :
+_assert_eq "a base that looks like an option moves no other branch" \
+  "$op_victim" "$(git -C "$op_repo" rev-parse refs/heads/victim)"
+_assert_eq "a base that looks like an option is checked out" "-Cvictim" \
+  "$(git -C "$op_repo" branch --show-current)"
+
+# Git takes a branch called `-` for the previous branch, which must not move.
+pv_repo=$(_tmpdir)
+pv_remote=$(_tmpdir)
+_init_repo "$pv_repo" "$pv_remote"
+git -C "$pv_repo" push --quiet origin feature:refs/heads/-
+git -C "$pv_repo" update-ref refs/heads/- main
+git -C "$pv_repo" switch --quiet -c previous main
+pv_previous=$(git -C "$pv_repo" rev-parse previous)
+git -C "$pv_repo" switch --quiet feature
+result=$(GH_PR_CASE=option-base GH_PR_BASE=- GH_LOG="$(_tmpdir)/gh.log" \
+  PATH="$bin_dir:$PATH" _pr_land "$pv_repo" 4 2>&1) || :
+_assert_contains "a base called - is not updated" \
+  "not updating -; Git cannot switch to a branch of this name" "$result"
+_assert_eq "a base called - does not move the previous branch" \
+  "$pv_previous feature" \
+  "$(git -C "$pv_repo" rev-parse previous) $(git -C "$pv_repo" branch --show-current)"
+
 # A base worktree is fast-forwarded in place, and the update is reported.
 lw_repo=$(_tmpdir)
 lw_remote=$(_tmpdir)

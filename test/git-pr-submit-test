@@ -127,7 +127,7 @@ fi
 
 if [[ "$1 $2" == "repo view" ]]; then
   if [[ "$*" == *"--json defaultBranchRef"* ]]; then
-    printf 'main\n'
+    printf '%s\n' "${GH_DEFAULT_BRANCH:-main}"
   else
     configured=$("$real" config --get remote.origin.url 2>/dev/null || true)
     if [[ "$configured" == *foreign/repo* ]]; then
@@ -222,7 +222,7 @@ if [[ "${1:-}" == -c && "${2:-}" == url.*.insteadOf=* &&
   set -- "${rewritten[@]}"
 fi
 if [[ "${GIT_TEST_MOVE_MAIN_AFTER_SWITCH:-0}" == 1 &&
-  "${1:-} ${2:-} ${3:-}" == "switch --quiet main" ]]; then
+  "${1:-} ${2:-} ${3:-} ${4:-}" == "switch --quiet -- main" ]]; then
   # Simulate a checkout hook or concurrent local Git process advancing main
   # after switch itself reports success. Keep the tree identical so only an
   # explicit OID verification can observe the race.
@@ -883,6 +883,27 @@ _assert_eq "divergence leaves local main untouched" "$diverged_local_head" \
   "$(git -C "$diverged_repo" rev-parse HEAD)"
 _assert_not_contains "divergence creates no pull request" \
   "pr create" "$(cat "$diverged_log" 2>/dev/null || true)"
+
+# A remote names its default branch. `git switch -Cvictim` would reset the
+# branch `victim` and drop its unpushed commit.
+option_repo=$(_tmpdir)/option
+_clone_main_repo "$remote" "$option_repo"
+git --git-dir="$remote" update-ref refs/heads/-Cvictim refs/heads/main
+git -C "$option_repo" fetch --quiet origin
+git -C "$option_repo" switch --quiet -c victim
+git -C "$option_repo" commit --quiet --allow-empty -m "unpushed work"
+option_victim=$(git -C "$option_repo" rev-parse victim)
+git -C "$option_repo" switch --quiet --detach origin/main
+git -C "$option_repo" update-ref refs/heads/-Cvictim HEAD
+git -C "$option_repo" symbolic-ref HEAD refs/heads/-Cvictim
+git -C "$option_repo" commit --quiet --allow-empty -m "Submitted work"
+result=$(cd "$option_repo" && GH_DEFAULT_BRANCH=-Cvictim \
+  GH_LOG="$(_tmpdir)/gh.log" PATH="$bin_dir:$PATH" \
+  "$ROOT/bin/git-pr-submit" 2>&1) || :
+_assert_eq "a default branch that looks like an option moves no other branch" \
+  "$option_victim" "$(git -C "$option_repo" rev-parse refs/heads/victim)"
+_assert_eq "a default branch that looks like an option is returned to" \
+  "-Cvictim" "$(git -C "$option_repo" branch --show-current)"
 
 # log.showSignature makes `git show` print verification lines (here `No
 # signature`, for SSH signatures without allowed signers) before the

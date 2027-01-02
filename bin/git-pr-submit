@@ -323,7 +323,8 @@ fi
 # processes can still move the ref, so verify both the symbolic branch and the
 # exact fetched OID before declaring the local recovery complete.
 _switch_error=""
-if ! git switch --quiet "$_base"; then
+# A name from a remote may look like an option: `-Cother` resets `other`.
+if ! git switch --quiet -- "$_base"; then
   _switch_error="the checkout could not return to $_base"
 else
   _returned_branch=$(git symbolic-ref -q --short HEAD 2>/dev/null) ||

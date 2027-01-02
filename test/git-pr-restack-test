@@ -200,6 +200,9 @@ if [[ "$1 $2" == "pr view" ]]; then
       fi
       printf '2\tOPEN\tfalse\tCLEAN\tchild\t%s\t%s\texample/repo\tfalse\thttps://github.test/example/repo/pull/2\tChild PR\n' "$head_oid" "$base"
       ;;
+    option-head)
+      printf '2\tOPEN\tfalse\tCLEAN\t-Cvictim\t%s\tparent\texample/repo\tfalse\thttps://github.test/example/repo/pull/2\tOption PR\n' "$head_oid"
+      ;;
     draft)
       printf '2\tOPEN\ttrue\tCLEAN\tchild\t%s\tparent\texample/repo\tfalse\thttps://github.test/example/repo/pull/2\tChild PR\n' "$head_oid"
       ;;
@@ -300,6 +303,24 @@ _assert_contains "pushes with lease" "pushing child to origin with --force-with-
 _assert_eq "leaves child checked out" "child" "$(git -C "$repo" branch --show-current)"
 _assert_eq "updates PR base" \
   "pr edit 2 --base main --repo github.test/example/repo" "$(cat "$log")"
+
+# Whoever opens a pull request names its branch. `git switch -Cvictim` would
+# reset the branch `victim` and drop its unpushed commit.
+repo_option=$(_tmpdir)
+remote_option=$(_tmpdir)
+_init_stack_repo "$repo_option" "$remote_option"
+git -C "$repo_option" push --quiet origin child:refs/heads/-Cvictim
+git -C "$repo_option" update-ref refs/heads/-Cvictim child
+git -C "$repo_option" switch --quiet -c victim
+_commit_file "$repo_option" victim.txt victim "unpushed work"
+option_victim=$(git -C "$repo_option" rev-parse victim)
+git -C "$repo_option" switch --quiet main
+result=$(GH_PR_CASE=option-head GH_LOG="$(_tmpdir)/gh.log" \
+  PATH="$bin_dir:$PATH" _pr_restack "$repo_option" 2 --base main 2>&1) || :
+_assert_eq "a head that looks like an option moves no other branch" \
+  "$option_victim" "$(git -C "$repo_option" rev-parse refs/heads/victim)"
+_assert_eq "a head that looks like an option is checked out" "-Cvictim" \
+  "$(git -C "$repo_option" branch --show-current)"
 
 # The base fetch and the rebase never start Git's auto maintenance, which
 # since Git 2.54 prunes the registration of a worktree moved without repair.

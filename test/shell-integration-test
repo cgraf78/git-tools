@@ -56,11 +56,16 @@ repo="$case_root/repo"
 fzf_args="$case_root/fzf-args"
 fzf_input="$case_root/fzf-input"
 editor_args="$case_root/editor-args"
+preview_output="$case_root/preview-output"
 mkdir -p "$fixture_home" "$fixture_bin" "$repo"
 
 # fzf is the only interactive boundary. The fake consumes the provider's real
 # candidate stream and returns one matching line, so the assertions exercise
 # Git selection behavior rather than merely asserting that a mock was called.
+# A line is matched by what fzf would show: with a field in front, the rest.
+# When GIT_TOOLS_TEST_FZF_PREVIEW names a file, the preview of the selected line
+# runs as fzf runs it: `{}` and `{1}` in single quotes, in the shell of $SHELL,
+# and `{1}` without the spaces around it.
 cat >"$fixture_bin/fzf" <<'EOF'
 #!/usr/bin/env bash
 set -u
@@ -73,13 +78,34 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   printf '%s\n' "$line" >>"$GIT_TOOLS_TEST_FZF_INPUT"
   if [[ -z "$selection" ]]; then
     if [[ -z "${GIT_TOOLS_TEST_FZF_MATCH:-}" || \
-      "$line" == *"$GIT_TOOLS_TEST_FZF_MATCH"* ]]; then
+      "${line#*$'\t'}" == *"$GIT_TOOLS_TEST_FZF_MATCH"* ]]; then
       selection="$line"
     fi
   fi
 done
 
-[[ -z "$selection" ]] || printf '%s\n' "$selection"
+[[ -n "$selection" ]] || exit 0
+printf '%s\n' "$selection"
+[[ -n "${GIT_TOOLS_TEST_FZF_PREVIEW:-}" ]] || exit 0
+
+quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+  printf "'"
+}
+
+preview=""
+for arg in "$@"; do
+  [[ "$arg" == --preview=* ]] && preview=${arg#--preview=}
+done
+field=$(printf '%s' "${selection%%$'\t'*}" | sed 's/^ *//; s/ *$//')
+while [[ "$preview" == *'{1}'* ]]; do
+  preview="${preview%%\{1\}*}$(quote "$field")${preview#*\{1\}}"
+done
+if [[ "$preview" == *'{}'* ]]; then
+  preview="${preview%%\{\}*}$(quote "$selection")${preview#*\{\}}"
+fi
+"$SHELL" -c "$preview" >"$GIT_TOOLS_TEST_FZF_PREVIEW" 2>&1
 EOF
 
 cat >"$fixture_bin/editor" <<'EOF'
@@ -217,6 +243,19 @@ assert_contains "commit picker shows the selected commit" \
 assert_contains "commit picker includes the selected patch" \
   "latest.txt" "$log_output"
 
+# A short commit ID is not always seven digits long, and a subject may hold a
+# longer hexadecimal word.
+git -C "$repo" commit -q --allow-empty -m "revert deadbeefcafe"
+git -C "$repo" config core.abbrev 4
+GIT_TOOLS_TEST_FZF_MATCH="revert deadbeefcafe"
+log_output=$(cd "$repo" && SHELL="$BASH" \
+  GIT_TOOLS_TEST_FZF_PREVIEW="$preview_output" git_tools_fzf_log)
+assert_contains "commit picker takes a short commit ID" \
+  "revert deadbeefcafe" "$log_output"
+assert_contains "commit picker previews a short commit ID" \
+  "revert deadbeefcafe" "$(cat "$preview_output")"
+git -C "$repo" config --unset core.abbrev
+
 printf 'modified\n' >>"$repo/tracked.txt"
 GIT_TOOLS_TEST_FZF_MATCH=tracked.txt
 (cd "$repo" && git_tools_fzf_status)
@@ -224,13 +263,228 @@ assert_eq "status picker sends the selected path to the editor hook" \
   "tracked.txt" "$(cat "$editor_args")"
 git -C "$repo" restore tracked.txt
 
+echo "=== shell integration: changed paths ==="
+# One repository holds a line of every kind. Nothing in it is cleaned up between
+# the shells below, so each of them sees the same list.
+paths_repo="$case_root/paths repo"
+submodule="$case_root/submodule"
+git init -q --initial-branch=main "$submodule"
+git -C "$submodule" -c user.email=test@example.com -c user.name=Test \
+  commit -q --allow-empty -m base
+mkdir -p "$paths_repo/sub"
+git init -q --initial-branch=main "$paths_repo"
+git -C "$paths_repo" config user.email test@example.com
+git -C "$paths_repo" config user.name "Git Tools Test"
+git -C "$paths_repo" config core.hooksPath /dev/null
+git -C "$paths_repo" config status.renames copies
+(
+  cd "$paths_repo" || exit 1
+  tracked=(staged unstaged 'x -> "y' 'old -> name' gone both 'with space' sub/in
+    conflict 'their change' 'our change' copied star st1r ' edge' $'line\n')
+  for name in "${tracked[@]}"; do
+    printf '%s\n1\n2\n3\n4\n5\n' "content of $name" >"$name"
+  done
+  git add -- "${tracked[@]}"
+  git -c protocol.file.allow=always submodule --quiet add "$submodule" 'sub module'
+  git commit -q -m base
+  git switch -q -c other
+  printf 'theirs\n' | tee conflict 'our change' >'added -> twice'
+  git rm -q -- 'their change'
+  git add -- conflict 'our change' 'added -> twice'
+  git commit -q -m theirs
+  git switch -q main
+  printf 'ours\n' | tee conflict 'their change' >'added -> twice'
+  git rm -q -- 'our change'
+  git add -- conflict 'their change' 'added -> twice'
+  git commit -q -m ours
+  git merge other >/dev/null 2>&1
+
+  git mv staged 'new -> staged'
+  git mv 'x -> "y' plain-target
+  git mv 'old -> name' 'new -> name'
+  mv unstaged 'unstaged 2'
+  git add -N -- 'unstaged 2'
+  cp copied 'copied 2'
+  printf 'more\n' >>copied
+  git add -- copied 'copied 2'
+  rm gone
+  printf 'first change\n' >>both
+  git add -- both
+  printf 'second change\n' >>both
+  printf 'space change\n' >>'with space'
+  printf 'sub change\n' >>sub/in
+  printf 'edge change\n' >>' edge'
+  printf 'line change\n' >>$'line\n'
+  git -C 'sub module' -c user.email=test@example.com -c user.name=Test \
+    commit -q --allow-empty -m later
+  printf 'one staged change\n' >>st1r
+  git add -- st1r
+  printf 'one change\n' >>st1r
+  printf 'starred\n' >'st*r'
+  git add -- ':(literal)st*r'
+  printf 'starred change\n' >>'st*r'
+  # shellcheck disable=SC2016 # These names must reach Git unexpanded.
+  for name in untracked $'new\nline' $'end\n' $'tab\there' 'n\303\274' 'q"t' \
+    "it's" 'back\slash' '\"' '100%d' '$(touch PWNED)`touch PWNED`;touch PWNED' \
+    "'; touch PWNED; '" ' edge ' ./-dash ./+plus 'a -> b'; do
+    printf 'untracked\n' >"$name"
+  done
+  printf 'untracked\n' >"$(printf 'n\303\274')"
+  # Some file systems refuse a name that is not valid UTF-8.
+  printf 'untracked\n' 2>/dev/null >"$(printf 'latin\344')" || :
+  mkdir 'a folder'
+  printf 'untracked\n' >'a folder/file'
+) || fail "changed paths fixture"
+
+# assert_status_pick SHELL NAME SHOWN PATH [PREVIEW [DIRECTORY]] picks the line
+# that contains SHOWN and expects exactly PATH in the editor and PREVIEW in the
+# preview. The dot keeps a newline at the end of a path.
+assert_status_pick() {
+  local pick_shell="$1" name="$2" shown="$3" expected="$4" preview="${5:-}"
+  local directory="${6:-$paths_repo}" actual
+
+  : >"$editor_args"
+  # shellcheck disable=SC2016 # The shell under test expands these.
+  (cd "$directory" &&
+    SHELL="$(command -v "${pick_shell%% *}")" \
+      GIT_TOOLS_TEST_FZF_MATCH="$shown" \
+      GIT_TOOLS_TEST_FZF_PREVIEW="$preview_output" \
+      $pick_shell -c '. "$1" && git_tools_fzf_status' sh "$SHELL_LIBRARY")
+  actual=$(cat "$editor_args" && printf .)
+  assert_eq "$pick_shell: $name opens its path" "$expected"$'\n.' "$actual"
+  if [[ -n "$preview" ]]; then
+    assert_contains "$pick_shell: $name has its preview" "$preview" \
+      "$(cat "$preview_output")"
+  fi
+}
+
+pick_shells=("$BASH --norc")
+command -v zsh >/dev/null 2>&1 && pick_shells+=("zsh -f")
+# macOS ships the oldest supported Bash.
+[[ "$(/bin/bash --version 2>/dev/null)" == *'version 3.2'* ]] &&
+  [[ "$BASH" != /bin/bash ]] && pick_shells+=("/bin/bash --norc")
+
+for pick_shell in "${pick_shells[@]}"; do
+  pick() { assert_status_pick "$pick_shell" "$@"; }
+  pick "staged rename" '"new -> staged"' 'new -> staged' 'content of staged'
+  pick "rename of a quoted name" 'plain-target' plain-target 'content of x'
+  pick "unstaged rename" '"unstaged 2"' 'unstaged 2' 'content of unstaged'
+  pick "copy" '"copied 2"' 'copied 2' 'content of copied'
+  pick "deleted file" ' gone' gone '-content of gone'
+  pick "file changed twice" ' both' both 'first change'
+  pick "file changed twice, not staged" ' both' both 'second change'
+  pick "name with a space" '"with space"' 'with space' 'space change'
+  pick "rename between names with arrows" '-> "new -> name"' 'new -> name' \
+    'content of old'
+  pick "conflict" 'UU' conflict 'ours'
+  pick "conflict, added twice" '"added -> twice"' 'added -> twice' 'ours'
+  pick "conflict, deleted by us" '"our change"' 'our change'
+  pick "conflict, deleted by them" '"their change"' 'their change'
+  pick "submodule" '"sub module"' 'sub module' 'Subproject commit'
+  pick "file in a folder" 'sub/in' sub/in 'sub change'
+  pick "name with a star" 'st*r' 'st*r' 'starred change'
+  if [[ "$(cat "$preview_output")" == *'one '*change* ]]; then
+    fail "$pick_shell: a name is not taken for a pattern"
+  else
+    pass "$pick_shell: a name is not taken for a pattern"
+  fi
+  pick "changed name with a space in front" '" edge"' ' edge' 'edge change'
+  pick "changed name with a newline at the end" '"line\n"' $'line\n' 'line change'
+  pick "untracked file" ' untracked' untracked
+  pick "untracked folder" '"a folder/"' 'a folder/'
+  pick "newline" 'new\nline' $'new\nline'
+  pick "newline at the end" 'end\n' $'end\n'
+  pick "tab" 'tab\there' $'tab\there'
+  pick "backslash and digits" 'n\\303\\274' 'n\303\274'
+  pick "name that is not ASCII" '"n\303\274"' "$(printf 'n\303\274')"
+  pick "double quote" 'q\"t' 'q"t'
+  pick "single quote" "it's" "it's"
+  pick "backslash" 'back\\slash' 'back\slash'
+  pick "backslash before a quote" '"\\\""' '\"'
+  pick "percent sign" '100%d' '100%d'
+  # shellcheck disable=SC2016 # The name must stay as it is.
+  pick "name that looks like code" '"$(touch' \
+    '$(touch PWNED)`touch PWNED`;touch PWNED'
+  pick "name that ends a quoted string" "\"';" "'; touch PWNED; '"
+  pick "spaces at both ends" '" edge "' ' edge '
+  pick "leading dash" ' -dash' ./-dash
+  pick "leading plus" ' +plus' ./+plus
+  pick "untracked name with an arrow" '"a -> b"' 'a -> b'
+  pick "same folder from below" ' in' in 'sub change' "$paths_repo/sub"
+  pick "other folder from below" '"../with space"' '../with space' \
+    'space change' "$paths_repo/sub"
+  git -C "$paths_repo" config status.relativePaths no
+  pick "path from the top, started below" '"with space"' '../with space' \
+    'space change' "$paths_repo/sub"
+  pick "leading dash from the top" ' -dash' ./-dash
+  git -C "$paths_repo" config --unset status.relativePaths
+  git -C "$paths_repo" config core.quotePath false
+  pick "name that is not ASCII, shown as it is" \
+    "$(printf 'n\303\274')" "$(printf 'n\303\274')"
+  if [[ -e "$paths_repo/$(printf 'latin\344')" ]]; then
+    pick "name that is not UTF-8, shown as it is" 'latin' "$(printf 'latin\344')"
+  fi
+  git -C "$paths_repo" config --unset core.quotePath
+  if [[ -e "$paths_repo/$(printf 'latin\344')" ]]; then
+    pick "name that is not UTF-8" '"latin\344"' "$(printf 'latin\344')"
+  fi
+done
+
+# Outside the work tree, Git names it by its whole path, which must not become
+# part of a program either.
+odd_repo="$case_root/v|e #%s"
+git init -q --initial-branch=main "$odd_repo"
+# shellcheck disable=SC2016 # The name must reach Git unexpanded.
+printf 'untracked\n' >"$odd_repo/"'x;touch${IFS}PWNED'
+for relative in true false; do
+  git -C "$odd_repo" config status.relativePaths "$relative"
+  : >"$editor_args"
+  (cd "$paths_repo" && GIT_DIR="$odd_repo/.git" GIT_WORK_TREE="$odd_repo" \
+    GIT_TOOLS_TEST_FZF_MATCH=PWNED git_tools_fzf_status)
+  # shellcheck disable=SC2016 # The name must stay as it is.
+  assert_eq "status picker opens a path from outside the work tree ($relative)" \
+    'untracked' "$(cat "$(cat "$editor_args")" 2>&1)"
+done
+assert_eq "no name ran as code" "" \
+  "$(cd "$paths_repo" && ls PWNED sub/PWNED 2>/dev/null)"
+
+(cd "$paths_repo" && GIT_TOOLS_TEST_FZF_MATCH=gone git_tools_fzf_status)
+assert_eq "status picker shows the lines as Git writes them" \
+  "$(git -C "$paths_repo" -c color.status=always status --short)" \
+  "$(cut -f2- "$fzf_input")"
+for option in --ansi $'--delimiter=\t' --with-nth=2.. --nth=..; do
+  assert_contains "status picker passes $(printf %q "$option")" \
+    " $option " "$(cat "$fzf_args")"
+done
+
+git -C "$paths_repo" config status.branch true
+: >"$editor_args"
+header_rc=0
+(cd "$paths_repo" && SHELL="$BASH" GIT_TOOLS_TEST_FZF_MATCH='##' \
+  GIT_TOOLS_TEST_FZF_PREVIEW="$preview_output" git_tools_fzf_status) ||
+  header_rc=$?
+assert_eq "status picker opens nothing for the branch line" "1:" \
+  "$header_rc:$(cat "$editor_args")"
+assert_eq "status picker previews nothing for the branch line" "" \
+  "$(cat "$preview_output")"
+
 printf 'stash base\n' >"$repo/stash.txt"
 git -C "$repo" add stash.txt
 git -C "$repo" commit -q -m "add stash fixture"
 printf 'stash restored\n' >"$repo/stash.txt"
-git -C "$repo" stash push -q -m "shell integration stash"
+git -C "$repo" stash push -q -m 'shell integration stash, not stash@{7}\nstash@{8}'
 GIT_TOOLS_TEST_FZF_MATCH="shell integration stash"
-printf 'n\n' | (cd "$repo" && git_tools_fzf_stash >/dev/null 2>&1)
+for pick_shell in "${pick_shells[@]}"; do
+  # shellcheck disable=SC2016 # The shell under test expands these.
+  stash_prompt=$(cd "$repo" && printf 'n\n' |
+    SHELL="$(command -v "${pick_shell%% *}")" \
+      GIT_TOOLS_TEST_FZF_PREVIEW="$preview_output" \
+      $pick_shell -c '. "$1" && git_tools_fzf_stash' sh "$SHELL_LIBRARY")
+  assert_eq "$pick_shell: stash picker asks for the selection only" \
+    "Apply stash@{0}? [y/N] " "$stash_prompt"
+  assert_contains "$pick_shell: stash picker previews the selection" \
+    "stash restored" "$(cat "$preview_output")"
+done
 assert_contains "stash picker keeps a declined stash" \
   "shell integration stash" "$(git -C "$repo" stash list)"
 assert_eq "stash picker leaves the files alone when declined" \
@@ -270,6 +524,52 @@ assert_contains "worktree picker enters the selected worktree" \
   "cwd=$worktree_root/topic" "$list_output"
 assert_contains "worktree picker uses the consumer compact hook" \
   "--consumer-pick" "$(cat "$fzf_args")"
+
+# The shorter path is the start of the longer one, in the list as well.
+git -C "$repo" worktree add -q -b spaced "$worktree_root/topic with  spaces"
+git -C "$repo" worktree add -q --detach "$worktree_root/topic with"
+git -C "$repo" worktree add -q -b quoted "$worktree_root/q\"t \\s"
+git -C "$repo" worktree add -q -b umlaut "$worktree_root/$(printf 'n\303\274')"
+for spaced_path in "$worktree_root/topic with  spaces" "$worktree_root/topic with" \
+  "$worktree_root/q\"t \\s" "$worktree_root/$(printf 'n\303\274')"; do
+  case "$spaced_path" in
+    *spaces) GIT_TOOLS_TEST_FZF_MATCH="[spaced]" ;;
+    *with) GIT_TOOLS_TEST_FZF_MATCH="(detached HEAD)" ;;
+    *s) GIT_TOOLS_TEST_FZF_MATCH="[quoted]" ;;
+    *) GIT_TOOLS_TEST_FZF_MATCH="[umlaut]" ;;
+  esac
+  spaced_output=$(cd "$repo" && git_tools_worktree_list && printf 'cwd=%s' "$PWD")
+  assert_eq "worktree picker enters ${spaced_path##*/}" \
+    "cwd=$spaced_path" "$spaced_output"
+  git -C "$repo" worktree remove "$spaced_path"
+done
+
+# Git lists the main worktree first, also when its path is the longer one.
+long_main="$case_root/main x  y"
+git init -q --initial-branch=main "$long_main"
+git -C "$long_main" -c user.email=test@example.com -c user.name=Test \
+  commit -q --allow-empty -m base
+git -C "$long_main" worktree add -q -b short "$case_root/main x"
+GIT_TOOLS_TEST_FZF_MATCH="[main]"
+assert_eq "worktree picker takes the longest path that fits" "$long_main" \
+  "$(cd "$case_root/main x" && git_tools_worktree_list && printf '%s' "$PWD")"
+
+cancel_rc=0
+(
+  # shellcheck disable=SC2329 # The picker calls this hook.
+  git_tools_fzf_pick() { cat >/dev/null && return 130; }
+  cd "$repo" && git_tools_worktree_list
+) || cancel_rc=$?
+assert_eq "worktree picker fails when nothing is chosen" 1 "$cancel_rc"
+unread_rc=0
+unread_output=$(
+  # shellcheck disable=SC2329 # The picker calls this hook.
+  git_tools_fzf_pick() { cat >/dev/null && printf 'not a line of the list\n'; }
+  cd "$repo" && git_tools_worktree_list 2>&1
+) || unread_rc=$?
+assert_eq "worktree picker says when it cannot read the path" \
+  "1:error: cannot read the worktree path in: not a line of the list" \
+  "$unread_rc:$unread_output"
 
 printf 'unsaved\n' >"$worktree_root/topic/unsaved.txt"
 unsaved_rc=0
